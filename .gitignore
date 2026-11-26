@@ -1,0 +1,28 @@
+# 运行时数据（任务记录、上传件、输出 PDF、config.json，含 API 令牌）
+data/
+output/
+jobs/
+uploads/
+tmp/
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+env/
+mamba_root/
+
+# 演示产物中的临时文件
+*.tmp
+*.log
+
+# 编辑器 / 系统
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# 本地配置（绝不提交令牌）
+config.json
+*.local.json

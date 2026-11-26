@@ -1,0 +1,208 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>扫描件 PDF OCR 工作台 — 把扫描件变成可搜索 PDF（开源 · 可 Docker 自托管）</title>
+<meta name="description" content="开源扫描件 PDF OCR 工作台：把图片型 PDF 转成可搜索的双层 PDF/A-2b，页面像素零改动。默认离线（RapidOCR/Tesseract），可选 PaddleOCR 官方 API，支持 Docker 一条命令自托管，附 Web 界面与关键词命中率验收工具。" />
+<meta name="keywords" content="扫描件PDF OCR, 可搜索PDF, 双层PDF, searchable PDF, OCRmyPDF, Tesseract, RapidOCR, PaddleOCR, 中文OCR, PDF/A-2b, 文档数字化, 自托管 OCR, Docker OCR, Web OCR 界面" />
+<link rel="canonical" href="https://jeephan.github.io/scanned-pdf-ocr-studio/" />
+<meta property="og:type" content="website" />
+<meta property="og:title" content="扫描件 PDF OCR 工作台 — 开源、可自托管、默认离线" />
+<meta property="og:description" content="图片型 PDF → 可搜索 PDF/A-2b，叠加不可见文本层，像素零改动。Web 界面 + Docker 部署 + 可选 PaddleOCR 云 API。" />
+<meta property="og:url" content="https://jeephan.github.io/scanned-pdf-ocr-studio/" />
+<meta property="og:image" content="https://jeephan.github.io/scanned-pdf-ocr-studio/assets/screenshots/01-overview.png" />
+<meta name="twitter:card" content="summary_large_image" />
+<meta name="twitter:title" content="扫描件 PDF OCR 工作台" />
+<meta name="twitter:description" content="扫描件 → 可搜索 PDF/A-2b；默认离线，Docker 自托管，含验收工具。" />
+<meta name="twitter:image" content="https://jeephan.github.io/scanned-pdf-ocr-studio/assets/screenshots/01-overview.png" />
+<style>
+  :root{
+    --bg:#070b16; --bg2:#0b1120; --card:rgba(255,255,255,.045); --line:rgba(255,255,255,.09);
+    --txt:#e8ecf6; --txt2:#a9b4cc; --muted:#7d88a1; --accent:#6c8cff; --accent2:#2dd4bf;
+    --ok:#34d399; --code:#0a0f1e;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:
+      radial-gradient(60% 45% at 12% 0%, rgba(108,140,255,.22), transparent 70%),
+      radial-gradient(55% 45% at 92% 8%, rgba(45,212,191,.16), transparent 70%),
+      linear-gradient(180deg,var(--bg2),var(--bg) 55%);
+    color:var(--txt);font:16px/1.7 "Segoe UI","Microsoft YaHei UI","PingFang SC",system-ui,sans-serif;}
+  .wrap{max-width:1040px;margin:0 auto;padding:0 24px}
+  header{padding:26px 0 10px;display:flex;align-items:center;justify-content:space-between;gap:14px;flex-wrap:wrap}
+  .brand{display:flex;align-items:center;gap:12px;font-weight:650;letter-spacing:.3px}
+  .dot{width:34px;height:34px;border-radius:10px;background:linear-gradient(135deg,var(--accent),var(--accent2));display:grid;place-items:center;font-size:16px}
+  nav a{color:var(--txt2);text-decoration:none;margin-left:18px;font-size:14px}
+  nav a:hover{color:var(--txt)}
+  .hero{padding:54px 0 18px}
+  .tagline{display:inline-flex;gap:8px;align-items:center;font-size:12.5px;color:var(--accent2);border:1px solid rgba(45,212,191,.3);background:rgba(45,212,191,.07);padding:5px 12px;border-radius:99px}
+  h1{font-size:clamp(30px,5vw,46px);line-height:1.2;margin:18px 0 14px;letter-spacing:-.5px}
+  h1 em{font-style:normal;background:linear-gradient(90deg,var(--accent),var(--accent2));-webkit-background-clip:text;background-clip:text;color:transparent}
+  .sub{color:var(--txt2);font-size:17px;max-width:760px}
+  .cta{margin:26px 0 8px;display:flex;gap:12px;flex-wrap:wrap}
+  .btn{display:inline-flex;align-items:center;gap:8px;padding:11px 20px;border-radius:12px;text-decoration:none;font-weight:600;font-size:14.5px}
+  .btn.primary{background:linear-gradient(135deg,var(--accent),var(--accent2));color:#07101f}
+  .btn.ghost{border:1px solid var(--line);color:var(--txt)}
+  .shot{margin:34px 0;border:1px solid var(--line);border-radius:18px;overflow:hidden;box-shadow:0 24px 60px -30px rgba(0,0,0,.9);background:var(--card)}
+  .shot img{width:100%;display:block}
+  section{padding:34px 0}
+  h2{font-size:24px;margin:0 0 16px;letter-spacing:-.3px}
+  .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(250px,1fr));gap:14px}
+  .card{background:var(--card);border:1px solid var(--line);border-radius:16px;padding:18px 18px 20px}
+  .card h3{margin:0 0 8px;font-size:15.5px}
+  .card p{margin:0;color:var(--txt2);font-size:14px}
+  .card .k{font-size:12px;color:var(--accent2);letter-spacing:.4px;margin-bottom:6px;display:block}
+  pre{background:var(--code);border:1px solid var(--line);border-radius:14px;padding:16px 18px;overflow:auto;font:13.5px/1.75 "Cascadia Mono",Consolas,monospace;color:#d6e2ff}
+  table{width:100%;border-collapse:collapse;font-size:14px;margin-top:8px}
+  th,td{text-align:left;padding:10px 12px;border-bottom:1px solid var(--line)}
+  th{color:var(--muted);font-weight:600;font-size:12.5px}
+  details{border:1px solid var(--line);border-radius:12px;padding:12px 16px;margin-bottom:10px;background:var(--card)}
+  details summary{cursor:pointer;font-weight:600;font-size:14.5px}
+  details p{color:var(--txt2);font-size:14px;margin:8px 0 0}
+  footer{border-top:1px solid var(--line);margin-top:30px;padding:26px 0 40px;color:var(--muted);font-size:13.5px}
+  a{color:var(--accent)}
+</style>
+<script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@graph": [
+    {
+      "@type": "SoftwareApplication",
+      "name": "Scanned-PDF OCR Studio",
+      "alternateName": "扫描件 PDF OCR 工作台",
+      "applicationCategory": "UtilitiesApplication",
+      "operatingSystem": "Windows, Linux, macOS, Docker",
+      "description": "Open-source self-hosted OCR workbench that turns image-only scanned PDFs into searchable PDF/A-2b files with an invisible text layer. Offline by default (RapidOCR + Tesseract), optional PaddleOCR cloud API, Docker deployment.",
+      "url": "https://github.com/Jeephan/scanned-pdf-ocr-studio",
+      "downloadUrl": "https://github.com/Jeephan/scanned-pdf-ocr-studio",
+      "license": "https://opensource.org/licenses/MIT",
+      "softwareVersion": "0.9.0",
+      "offers": {"@type": "Offer", "price": "0", "priceCurrency": "CNY"},
+      "featureList": [
+        "图片型 PDF 转可搜索 PDF",
+        "不可见文本层（PDF Tr 3）",
+        "PDF/A-2b 归档输出",
+        "RapidOCR / Tesseract 本地离线识别",
+        "PaddleOCR 官方 API 可选",
+        "关键词命中率验收工具",
+        "Docker 自托管"
+      ]
+    },
+    {
+      "@type": "FAQPage",
+      "mainEntity": [
+        {"@type":"Question","name":"什么是可搜索 PDF？",
+         "acceptedAnswer":{"@type":"Answer","text":"可搜索 PDF（searchable PDF / 双层 PDF）底层是原始扫描图像、上层是识别出的文字层，文字层用不可见渲染模式叠加，因此版面不变但可搜索、可复制、可高亮。"}},
+        {"@type":"Question","name":"OCR 会改动原始扫描画面吗？",
+         "acceptedAnswer":{"@type":"Answer","text":"不会。文本层使用 PDF 文本渲染模式 3（不可见），像素零改动；实测两页样本平均像素差 0.06/255。"}},
+        {"@type":"Question","name":"需要联网或上传文件吗？",
+         "acceptedAnswer":{"@type":"Answer","text":"默认完全离线：RapidOCR 与 Tesseract 均在本机推理，不联网、不上传。只有主动配置 PaddleOCR 令牌并选择云端引擎时，文件才会发往官方接口。"}},
+        {"@type":"Question","name":"中文合同识别准确吗？",
+         "acceptedAnswer":{"@type":"Answer","text":"默认 RapidOCR 在清晰中文合同样本上 6/6 关键词精确命中；倾斜 2°、带噪点、JPEG 压缩、整页倒置的仿真件 7/7。Tesseract 5（tessdata_best）分别为 4/6 与 5/7。"}},
+        {"@type":"Question","name":"怎么部署？",
+         "acceptedAnswer":{"@type":"Answer","text":"推荐 Docker：克隆仓库后执行 docker compose up -d --build，打开 http://localhost:8848。也可直接 python app/app.py；Windows 无管理员环境可用 micromamba 装原生依赖。"}},
+        {"@type":"Question","name":"为什么 OCR 后编号搜不到？",
+         "acceptedAnswer":{"@type":"Answer","text":"OCRmyPDF 内置 RapidOCR 默认开启 return_word_box，会逐字返回词框，导致字母数字被插空格。本项目已关闭该选项，编号与金额可以完整命中。"}}
+      ]
+    }
+  ]
+}
+</script>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div class="brand"><span class="dot">◫</span> Scanned-PDF OCR Studio</div>
+    <nav>
+      <a href="#features">功能</a>
+      <a href="#start">部署</a>
+      <a href="#engines">引擎</a>
+      <a href="#faq">FAQ</a>
+      <a href="https://github.com/Jeephan/scanned-pdf-ocr-studio">GitHub</a>
+    </nav>
+  </header>
+
+  <div class="hero">
+    <span class="tagline">开源 · MIT · 默认离线 · Docker 自托管</span>
+    <h1>把扫描件 PDF 变成<em>可搜索、可归档</em>的文档</h1>
+    <p class="sub">页面像素零改动，只叠加一层不可见文字。自带 Web 工作台、进度可视化与原图/结果对照，
+      并用「关键词命中率」告诉你到底有没有搜得到——而不是靠肉眼翻页猜。</p>
+    <div class="cta">
+      <a class="btn primary" href="https://github.com/Jeephan/scanned-pdf-ocr-studio">查看源码 / Star ⭐</a>
+      <a class="btn ghost" href="#start">docker compose up</a>
+    </div>
+  </div>
+
+  <div class="shot"><img src="assets/screenshots/01-overview.png" alt="扫描件 PDF OCR 工作台界面：拖拽上传、引擎选择、任务队列" loading="lazy" /></div>
+
+  <section id="features">
+    <h2>为什么不是又一个 OCR 脚本</h2>
+    <div class="grid">
+      <div class="card"><span class="k">像素零改动</span><h3>不可见文本层</h3>
+        <p>文本渲染模式 3 叠加在原图上：看着还是扫描件，但能搜、能选、能复制、能被知识库索引。实测像素差 0.06/255。</p></div>
+      <div class="card"><span class="k">长库友好</span><h3>PDF/A-2b 归档</h3>
+        <p>Ghostscript 规范化字体与色彩空间，十年后换设备仍能打开；也可一键切普通 PDF。</p></div>
+      <div class="card"><span class="k">可验收</span><h3>关键词命中率</h3>
+        <p>批量输入编号、金额、人名，直接给出命中率环图与所在页——把"识别对不对"从感觉变成数字。</p></div>
+      <div class="card"><span class="k">默认离线</span><h3>本机推理</h3>
+        <p>RapidOCR（中文优先）与 Tesseract 5 都在本地跑，合同不出内网；云端 API 只是可选加分项。</p></div>
+      <div class="card"><span class="k">一条命令</span><h3>Docker 自托管</h3>
+        <p>单容器镜像，<code>./data</code> 挂载持久化；重建不丢任务，适合放 NAS 或内网小主机。</p></div>
+      <div class="card"><span class="k">零构建</span><h3>原生前端</h3>
+        <p>HTML/CSS/JS 无 CDN、无打包步骤，内网离线环境照样能打开，深浅双主题。</p></div>
+    </div>
+  </section>
+
+  <section id="start">
+    <h2>三步跑起来</h2>
+<pre>git clone https://github.com/Jeephan/scanned-pdf-ocr-studio.git
+cd scanned-pdf-ocr-studio
+docker compose up -d --build
+# 打开 http://localhost:8848 ，拖一个扫描件进去</pre>
+    <table>
+      <tr><th>方式</th><th>适用</th><th>命令</th></tr>
+      <tr><td>Docker（推荐）</td><td>有 Docker 的任何机器</td><td><code>docker compose up -d --build</code></td></tr>
+      <tr><td>Python 直跑</td><td>已装 tesseract / ghostscript / qpdf</td><td><code>python app/app.py</code></td></tr>
+      <tr><td>Windows 原生</td><td>无管理员、无 WSL、老系统</td><td>micromamba + pip，见 docs/DEPLOY-WINDOWS.md</td></tr>
+    </table>
+  </section>
+
+  <section id="engines">
+    <h2>三种引擎，按需切换</h2>
+    <table>
+      <tr><th>引擎</th><th>位置</th><th>适合</th><th>产出</th></tr>
+      <tr><td><b>RapidOCR</b>（默认）</td><td>本地</td><td>中文合同、编号、金额</td><td>可搜索 PDF/A-2b</td></tr>
+      <tr><td>Tesseract 5</td><td>本地</td><td>英文为主、机器较弱</td><td>可搜索 PDF/A-2b</td></tr>
+      <tr><td>PaddleOCR 官方 API</td><td>云端（可选）</td><td>手写、表格、公式、不想吃 CPU</td><td>可搜索 PDF 或 Markdown</td></tr>
+    </table>
+    <p style="color:var(--txt2);font-size:14px">云端模型可选 PP-OCRv6（最新 OCR）、PP-OCRv5 / v5-latin、PaddleOCR-VL-1.6（文档解析）等；令牌填在界面设置里，留空即完全不联网。</p>
+  </section>
+
+  <section id="faq">
+    <h2>常见问题</h2>
+    <details open><summary>什么是「可搜索 PDF」？</summary>
+      <p>也叫双层 PDF：底层是原始扫描图像，上层是识别出的文字层。文字层用不可见渲染模式叠加，所以版面不变，但可以搜索、复制、选中高亮。</p></details>
+    <details><summary>会改动我的原始扫描画面吗？</summary>
+      <p>不会。文本层是 PDF 文本渲染模式 3（Tr 3），不填充不描边。实测抽样像素差 0.06/255，肉眼与打印都看不出差别。</p></details>
+    <details><summary>需要联网吗？文件会不会上传？</summary>
+      <p>默认完全离线。只有你主动填了 PaddleOCR 令牌并选云端引擎时，文件才会发往官方接口；涉密件请只用本地引擎。</p></details>
+    <details><summary>中文识别到底准不准？</summary>
+      <p>清晰中文合同 6/6 个关键词精确命中；倾斜 2°、带噪点、JPEG 压缩、整页倒置的仿真件 7/7。对照的 Tesseract 为 4/6 与 5/7。</p></details>
+    <details><summary>为什么识别完编号还是搜不到？</summary>
+      <p>常见原因是 RapidOCR 的 <code>return_word_box</code> 把字母数字拆成单字并插空格。本项目已在代码与镜像构建期关闭它，编号、金额可整串命中。</p></details>
+    <details><summary>输出为什么是 PDF/A-2b？</summary>
+      <p>它是归档标准，要求字体嵌入、色彩空间明确，适合长期保存。界面里也可以改输出普通 PDF。</p></details>
+    <details><summary>能在没有 Docker 的老 Windows 上跑吗？</summary>
+      <p>能。实测 Win10 1809 LTSC、3.9 GB 内存、普通账号，用 micromamba 装原生二进制 + pip 即可，无需 WSL 或 Hyper-V。</p></details>
+    <details><summary>许可证与商用？</summary>
+      <p>MIT，可商用、可修改、可再分发，保留版权声明即可。</p></details>
+  </section>
+
+  <footer>
+    <div>Scanned-PDF OCR Studio · MIT License · <a href="https://github.com/Jeephan/scanned-pdf-ocr-studio">GitHub</a> ·
+      <a href="https://github.com/Jeephan/scanned-pdf-ocr-studio/blob/main/docs/FAQ.md">完整 FAQ</a></div>
+    <div style="margin-top:6px">本站为项目落地页；文档与源码以仓库为准。</div>
+  </footer>
+</div>
+</body>
+</html>

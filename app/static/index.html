@@ -1,0 +1,322 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>扫描件 PDF · OCR 工作台</title>
+<link rel="icon" href="/favicon.ico" />
+<link rel="stylesheet" href="/static/style.css?v=r7" />
+</head>
+<body>
+<div class="bg-glow"></div>
+
+<header class="topbar">
+  <div class="brand">
+    <div class="logo">
+      <svg viewBox="0 0 40 40" fill="none">
+        <rect x="1" y="1" width="38" height="38" rx="12" fill="url(#g1)"/>
+        <path d="M12 10h12l5 5v15H12z" fill="#0b1020" opacity=".92"/>
+        <path d="M12 10h12l5 5h-5z" fill="#0b1020" opacity=".55"/>
+        <rect x="15.5" y="24" width="13" height="2.4" rx="1.2" fill="#2dd4bf"/>
+        <rect x="15.5" y="29" width="9" height="2.4" rx="1.2" fill="#6c8cff"/>
+        <defs><linearGradient id="g1" x1="0" y1="0" x2="40" y2="40">
+          <stop stop-color="#6c8cff"/><stop offset="1" stop-color="#2dd4bf"/>
+        </linearGradient></defs>
+      </svg>
+    </div>
+    <div class="brand-txt">
+      <h1>扫描件 PDF · OCR 工作台</h1>
+      <p>图片型 PDF → 可搜索双层 PDF　·　本地离线 / PaddleOCR 云端双引擎</p>
+    </div>
+  </div>
+  <div class="top-actions">
+    <div class="pill" id="serverPill"><i class="dot"></i><span>连接中…</span></div>
+    <button class="btn ghost" id="btnOpenOut" title="在资源管理器中打开输出目录">
+      <svg viewBox="0 0 24 24"><path d="M3 7h6l2 2h10v9a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1V7z"/></svg>
+      输出文件夹
+    </button>
+    <button class="btn ghost" id="btnSettings" title="PaddleOCR API 设置">
+      <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3.2"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.9l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.9-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.9.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.9 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.9l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.9.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.9-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.9V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg>
+      API 设置
+    </button>
+    <button class="btn icon" id="btnTheme" title="切换明暗主题">
+      <svg viewBox="0 0 24 24" class="i-moon"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg>
+      <svg viewBox="0 0 24 24" class="i-sun"><circle cx="12" cy="12" r="4.2"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M4.5 4.5l2 2M17.5 17.5l2 2M19.5 4.5l-2 2M6.5 17.5l-2 2"/></svg>
+    </button>
+  </div>
+</header>
+
+<main class="layout">
+  <!-- ============ 左栏 ============ -->
+  <aside class="side">
+    <section class="card upload-card">
+      <div class="card-head">
+        <h2>添加文件</h2>
+        <span class="muted">支持多选</span>
+      </div>
+      <div class="dropzone" id="dropzone">
+        <input type="file" id="fileInput" accept="application/pdf,.pdf" multiple hidden />
+        <svg class="dz-icon" viewBox="0 0 24 24"><path d="M12 16V4m0 0L7.5 8.5M12 4l4.5 4.5"/><path d="M4 15v3.5A1.5 1.5 0 0 0 5.5 20h13A1.5 1.5 0 0 0 20 18.5V15"/></svg>
+        <div class="dz-main">点击选择，或把 PDF 拖到这里</div>
+        <div class="dz-sub">单个文件建议 ≤ 200 MB　·　可一次拖入多个</div>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="card-head"><h2>识别设置</h2><span class="muted" id="engineHint">中文优先</span></div>
+
+      <label class="field-label">OCR 引擎</label>
+      <div class="seg three" id="segEngine">
+        <button class="seg-item active" data-engine="rapidocr">
+          <b>RapidOCR</b><span>本地 · 中文优先</span>
+        </button>
+        <button class="seg-item" data-engine="tesseract">
+          <b>Tesseract</b><span>本地 · 速度优先</span>
+        </button>
+        <button class="seg-item" data-engine="api">
+          <b>PaddleOCR</b><span>云端 · 最新模型</span>
+        </button>
+      </div>
+
+      <div class="api-panel" id="apiPanel" hidden>
+        <div class="api-row">
+          <label class="field-label">云端模型</label>
+          <select id="selApiModel" class="input"></select>
+        </div>
+        <p class="api-note" id="apiNote">—</p>
+      </div>
+
+      <div class="row2">
+        <div>
+          <label class="field-label">输出格式</label>
+          <select id="selOutput" class="input">
+            <option value="pdfa">PDF/A-2b（归档标准）</option>
+            <option value="pdf">普通 PDF（更快）</option>
+          </select>
+        </div>
+        <div>
+          <label class="field-label">并发进程</label>
+          <div class="stepper">
+            <button class="step-btn" id="jobsMinus">−</button>
+            <span id="jobsVal">2</span>
+            <button class="step-btn" id="jobsPlus">+</button>
+          </div>
+        </div>
+      </div>
+
+      <label class="field-label">语言（Tesseract 生效）</label>
+      <select id="selLang" class="input">
+        <option value="chi_sim+eng">中文简体 + 英文（推荐）</option>
+        <option value="chi_sim">仅中文简体</option>
+        <option value="chi_tra+eng">中文繁体 + 英文</option>
+        <option value="eng">仅英文</option>
+      </select>
+
+      <div class="toggles">
+        <label class="toggle"><input type="checkbox" id="optSidecar" /><i></i><span>同时导出 TXT 文本</span></label>
+        <label class="toggle"><input type="checkbox" id="optRedo" /><i></i><span>重做已有文本层</span></label>
+        <label class="toggle"><input type="checkbox" id="optForce" checked /><i></i><span>覆盖同名输出</span></label>
+      </div>
+    </section>
+
+    <section class="card engine-card" id="engineCard">
+      <div class="card-head"><h2>运行环境</h2><span class="muted">全部本地离线</span></div>
+      <div class="kv" id="versions"><div class="kv-row"><span>读取中…</span></div></div>
+      <div class="kv-row path-row"><span>输出目录</span><code id="outDir">—</code></div>
+    </section>
+  </aside>
+
+  <!-- ============ 右栏 ============ -->
+  <section class="main">
+    <div class="stats">
+      <div class="stat"><div class="stat-num" id="stTotal">0</div><div class="stat-lbl">任务总数</div></div>
+      <div class="stat ok"><div class="stat-num" id="stDone">0</div><div class="stat-lbl">已完成</div></div>
+      <div class="stat"><div class="stat-num" id="stPages">0</div><div class="stat-lbl">已处理页数</div></div>
+      <div class="stat"><div class="stat-num" id="stChars">0</div><div class="stat-lbl">生成字符</div></div>
+    </div>
+
+    <div class="workspace">
+      <div class="list-pane">
+        <div class="pane-head">
+          <h2>任务队列 <span class="count" id="jobCount">0</span></h2>
+          <div class="pane-tools">
+            <span class="queue-pill" id="queuePill">空闲</span>
+            <button class="btn icon sm" id="btnRefresh" title="刷新">
+              <svg viewBox="0 0 24 24"><path d="M20 12a8 8 0 1 1-2.4-5.7"/><path d="M20 3v4h-4"/></svg>
+            </button>
+          </div>
+        </div>
+        <div class="job-list" id="jobList">
+          <div class="empty" id="emptyJobs">
+            <svg viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h10"/></svg>
+            <b>还没有任务</b>
+            <span>先在左侧添加 PDF 文件</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="detail-pane" id="detailPane">
+        <div class="detail-empty" id="detailEmpty">
+          <div class="ring">
+            <svg viewBox="0 0 24 24"><path d="M14 3v5h5"/><path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M8 13h8M8 17h5"/></svg>
+          </div>
+          <b>选中左侧任务查看详情</b>
+          <span>可预览页面效果、核对文本层、跑关键词检索</span>
+        </div>
+
+        <div class="detail-body" id="detailBody" hidden>
+          <div class="detail-head">
+            <div class="dh-main">
+              <h2 id="dName">—</h2>
+              <div class="dh-meta">
+                <span id="dBadge" class="badge">—</span>
+                <span class="muted" id="dMeta"></span>
+              </div>
+            </div>
+            <div class="dh-actions">
+              <button class="btn primary sm" id="btnDownload" hidden>
+                <svg viewBox="0 0 24 24"><path d="M12 4v11m0 0l-4-4m4 4l4-4"/><path d="M5 19h14"/></svg>
+                下载 PDF
+              </button>
+              <button class="btn primary sm" id="btnDownloadMd" hidden>
+                <svg viewBox="0 0 24 24"><path d="M12 4v11m0 0l-4-4m4 4l4-4"/><path d="M5 19h14"/></svg>
+                下载 Markdown
+              </button>
+              <button class="btn ghost sm" id="btnDownloadTxt" hidden>下载 TXT</button>
+              <button class="btn ghost sm" id="btnRetry">重跑</button>
+              <button class="btn danger sm" id="btnDelete">删除</button>
+            </div>
+          </div>
+
+          <div class="progress-line">
+            <div class="bar"><div class="bar-fill" id="dBar"></div></div>
+            <span class="stage" id="dStage">—</span>
+          </div>
+
+          <div class="tabs" id="tabs">
+            <button class="tab active" data-tab="preview">页面预览</button>
+            <button class="tab" data-tab="text">文本层</button>
+            <button class="tab" data-tab="search">检索测试</button>
+            <button class="tab" data-tab="log">运行日志</button>
+          </div>
+
+          <div class="tab-panes">
+            <!-- 预览 -->
+            <div class="tab-pane active" data-pane="preview">
+              <div class="md-note" id="mdNote" hidden>云端文档解析模式输出 Markdown（含表格/公式），不生成文本层 PDF，因此这里只展示原始页。</div>
+              <div class="preview-grid">
+                <figure class="preview-box">
+                  <figcaption><span>原始扫描件</span><em>无文本层，图片</em></figcaption>
+                  <div class="frame"><img id="imgOrig" alt="原始页" /></div>
+                </figure>
+                <figure class="preview-box ocr-fig">
+                  <figcaption><span id="ocrCap">OCR 结果</span><em id="ocrCapSub">已叠加隐藏文本层</em></figcaption>
+                  <div class="frame"><img id="imgOcr" alt="OCR 页" /></div>
+                </figure>
+              </div>
+              <div class="pager">
+                <button class="btn icon sm" id="pagePrev">‹</button>
+                <span id="pageInfo">第 1 页</span>
+                <button class="btn icon sm" id="pageNext">›</button>
+              </div>
+            </div>
+
+            <!-- 文本层 -->
+            <div class="tab-pane" data-pane="text">
+              <div class="text-tools">
+                <span class="muted" id="textStat">—</span>
+                <button class="btn ghost sm" id="btnCopyText">复制全文</button>
+              </div>
+              <div class="text-body" id="textBody"><span class="muted">加载中…</span></div>
+            </div>
+
+            <!-- 检索测试 -->
+            <div class="tab-pane" data-pane="search">
+              <div class="search-box">
+                <textarea id="kwInput" class="input area" rows="3"
+                  placeholder="输入要验证的关键词，用回车或逗号分隔，例如：招标编号, 1,234,500.00, 壹佰贰拾叁万"></textarea>
+                <div class="search-actions">
+                  <span class="muted">按“关键词搜索命中率”验收，比肉眼翻页更可靠</span>
+                  <button class="btn primary sm" id="btnSearch">开始检索</button>
+                </div>
+              </div>
+              <div class="search-result" id="searchResult">
+                <div class="empty small"><b>尚未检索</b><span>输入关键词后点击“开始检索”</span></div>
+              </div>
+            </div>
+
+            <!-- 日志 -->
+            <div class="tab-pane" data-pane="log">
+              <pre class="terminal" id="logBody"></pre>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+</main>
+
+<div class="toast-wrap" id="toasts"></div>
+<div class="drag-overlay" id="dragOverlay"><div>松开即可添加文件</div></div>
+
+<div class="modal-mask" id="cfgMask" hidden>
+  <div class="modal">
+    <div class="modal-head">
+      <div>
+        <h2>PaddleOCR 官方 API</h2>
+        <p class="muted">云端识别，无需本地部署模型；令牌只保存在本机</p>
+      </div>
+      <button class="btn icon sm" id="cfgClose" title="关闭">✕</button>
+    </div>
+    <div class="modal-body">
+      <div class="cfg-state" id="cfgState"></div>
+      <label class="field-label">服务地址</label>
+      <input class="input" id="cfgBase" placeholder="https://paddleocr.aistudio-app.com">
+
+      <label class="field-label">访问令牌 Access Token</label>
+      <div class="token-row">
+        <input class="input" id="cfgToken" type="password" autocomplete="off"
+               placeholder="粘贴令牌；留空则沿用已保存的令牌">
+        <button class="btn icon sm" id="cfgEye" title="显示/隐藏">👁</button>
+      </div>
+      <p class="muted tiny">获取：打开 <a href="https://aistudio.baidu.com/paddleocr" target="_blank" rel="noopener">AI Studio · PaddleOCR</a> → 右上角 API → 复制示例代码里的 TOKEN。免费额度按天计，令牌写入 <code>data/config.json</code>（Docker 为 <code>/data/config.json</code>），仅本机可读。</p>
+
+      <div class="row2">
+        <div>
+          <label class="field-label">默认模型</label>
+          <select class="input" id="cfgModel"></select>
+        </div>
+        <div>
+          <label class="field-label">请求超时（秒）</label>
+          <input class="input" id="cfgReqTime" type="number" min="30" max="900" step="10">
+        </div>
+      </div>
+
+      <div class="row2">
+        <div>
+          <label class="field-label">轮询总超时（秒）</label>
+          <input class="input" id="cfgPollTime" type="number" min="60" max="7200" step="60">
+        </div>
+        <div>
+          <label class="field-label">免费额度</label>
+          <div class="quota-hint">官方按账号按天计算，可在 PaddleOCR 控制台查看</div>
+        </div>
+      </div>
+
+      <div class="toggles">
+        <label class="toggle"><input type="checkbox" id="cfgOrient" /><i></i><span>文档方向自动校正（放反 / 旋转页）</span></label>
+        <label class="toggle"><input type="checkbox" id="cfgUnwarp" /><i></i><span>文档拉平（弯曲 / 透视矫正）</span></label>
+        <label class="toggle"><input type="checkbox" id="cfgVisualize" /><i></i><span>取回页面预览图（用于精确换算文本层坐标）</span></label>
+      </div>
+
+    </div>
+    <div class="modal-foot">
+      <button class="btn ghost" id="cfgTest">测试连接</button>
+      <button class="btn primary" id="cfgSave">保存设置</button>
+    </div>
+  </div>
+</div>
+
+<script src="/static/app.js?v=r7"></script>
+</body>
+</html>

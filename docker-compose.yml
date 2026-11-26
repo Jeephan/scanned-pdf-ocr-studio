@@ -1,0 +1,27 @@
+services:
+  ocr-studio:
+    build:
+      context: .
+    image: scanned-pdf-ocr-studio:latest
+    container_name: ocr-studio
+    ports:
+      - "8848:8848"
+    volumes:
+      # 任务记录 / 上传件 / 输出 PDF / config.json 全部落在宿主机 ./data
+      - ./data:/data
+    environment:
+      OCRUI_PORT: 8848
+      OCRUI_DATA: /data
+      OMP_NUM_THREADS: "2"
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8848/api/status"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+    # 内存紧张时可放开限制；OCR 每页约占 200~400MB 峰值
+    # deploy:
+    #   resources:
+    #     limits:
+    #       memory: 3g

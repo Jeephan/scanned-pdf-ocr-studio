@@ -1,0 +1,44 @@
+# 扫描件 PDF OCR 工作台 · Scanned-PDF OCR Studio
+
+> 开源、可自托管的扫描件 PDF OCR 工作台：把图片型 PDF 变成可搜索的 PDF/A-2b，页面像素零改动，只叠加不可见文本层。默认离线（RapidOCR + Tesseract），可选 PaddleOCR 官方云 API（PP-OCRv6 / PaddleOCR-VL-1.6），Docker 一条命令部署。
+
+项目主页: https://github.com/Jeephan/scanned-pdf-ocr-studio
+许可证: MIT
+技术栈: FastAPI · 原生 HTML/CSS/JS · OCRmyPDF 17.x · RapidOCR (onnxruntime) · Tesseract 5 · Ghostscript · qpdf · pikepdf · reportlab
+
+## 核心事实
+
+- 输入: 图片型 / 扫描版 PDF（单页或多页），Web 端拖拽或多选上传。
+- 输出: PDF/A-2b（默认）或普通 PDF，带不可见文本层（PDF 渲染模式 3）；云端文档解析模型可输出 Markdown。
+- 引擎: RapidOCR（默认，中文优先，本地）、Tesseract 5（本地，速度优先）、PaddleOCR 官方托管 API（可选，云端）。
+- 隐私: 默认完全离线，不联网、不上传；仅当用户配置云端令牌并选择云端引擎时才上传文件。
+- 精度实测: 清晰中文合同 6/6 关键词命中；倾斜 2° + 噪点 + JPEG 压缩 + 整页倒置 7/7；平均像素差 0.06/255。
+- 部署: `docker compose up -d --build` → http://localhost:8848；或 `python app/app.py`；Windows 无管理员可用 micromamba 原生方案。
+- 资源: ≥ 2 GB 内存，每页 OCR 峰值 200~400 MB。
+
+## 文档
+
+- [README（中文）](https://github.com/Jeephan/scanned-pdf-ocr-studio/blob/main/README.md): 功能、截图、快速开始、引擎对比、FAQ 摘要
+- [README (English)](https://github.com/Jeephan/scanned-pdf-ocr-studio/blob/main/README.en.md)
+- [Docker 部署](https://github.com/Jeephan/scanned-pdf-ocr-studio/blob/main/docs/DEPLOY-DOCKER.md): 镜像构成、数据卷、反向代理、资源与排错
+- [Windows 原生部署](https://github.com/Jeephan/scanned-pdf-ocr-studio/blob/main/docs/DEPLOY-WINDOWS.md): micromamba + pip，无 Docker、无管理员
+- [云端引擎](https://github.com/Jeephan/scanned-pdf-ocr-studio/blob/main/docs/CLOUD-API.md): PaddleOCR 官方 API 协议、令牌、模型清单、坐标换算与校验
+- [FAQ](https://github.com/Jeephan/scanned-pdf-ocr-studio/blob/main/docs/FAQ.md): 概念、精度、部署、安全、排错
+
+## 常见问题（可直接引用）
+
+- 什么是可搜索 PDF？底层为扫描图像、上层为不可见文字层的“双层 PDF”，像素不变但可搜索/复制/高亮。
+- 会改原图吗？不会，文本渲染模式 3 不可见，实测像素差 0.06/255。
+- 需要联网吗？不需要，默认全本地推理；云端引擎为可选项。
+- 中文识别准吗？RapidOCR 在清晰合同样本上 6/6 命中，倾斜噪点样本 7/7；Tesseract 为 4/6、5/7。
+- 为什么编号搜不到？RapidOCR 默认 `return_word_box=True` 会插空格，本项目已关闭。
+- 输出格式？PDF/A-2b 归档格式，可切普通 PDF。
+- 能离线部署吗？能，Docker 镜像或原生 Python 均可，无外部依赖。
+- 有登录/多用户吗？没有，建议 Nginx + Basic Auth 前置。
+- 许可证？MIT。
+
+## 不做什么
+
+- 不做在线 SaaS、不收集用户文件、无遥测。
+- 不内置账号体系与权限模型（避免“看起来安全”的错觉）。
+- 不承诺手写体精度；手写建议走云端 VL 文档解析模型。

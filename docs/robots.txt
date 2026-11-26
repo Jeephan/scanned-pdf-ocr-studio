@@ -1,0 +1,4 @@
+User-agent: *
+Allow: /
+
+Sitemap: https://jeephan.github.io/scanned-pdf-ocr-studio/sitemap.xml
