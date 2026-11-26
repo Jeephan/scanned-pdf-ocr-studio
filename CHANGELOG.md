@@ -24,5 +24,5 @@
 - **窄窗口滚动**：早期版本整页 `overflow:hidden` + 固定视口高度导致面板无法滚动；已改为整页滚动 + 各面板定高内部滚动 + 左栏吸顶。
 - **已完成任务的运行日志为空**：列表接口只带 `log_tail`，现改为打开日志标签时拉取任务详情。
 - 云端 OCR 产出为"普通 PDF + 文本层"（未过 Ghostscript 归档转换），因此不是 PDF/A-2b；需要归档请用本地引擎。
-- Docker 镜像由 GitHub Actions 做构建校验；作者本机为 Win10 1809（无法安装 Docker），未做本地运行验证。
+- 镜像未在作者本机运行验证（Win10 1809 装不了 Docker）。仓库自带 .github/workflows/docker.yml：启用 Actions 后每次提交都会构建镜像、起容器、跑一遍 examples/demo-contract.pdf 并断言输出字符数，用 CI 结果代替本机验证。
 - 未内置登录与权限控制，公网/内网多人使用请前置 Nginx + Basic Auth。
