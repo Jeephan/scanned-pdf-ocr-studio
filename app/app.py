@@ -274,7 +274,39 @@ def save_job(j: dict) -> None:
     tmp.replace(JOBS_DIR / f"{j['id']}.json")
 
 
+def _migrate_error(j: dict) -> bool:
+    """老任务（改动前失败、只有退出码/英文报错）补上「原因 + 建议」，只跑一次。"""
+    if j.get("status") != "error" or j.get("error_hint"):
+        return False
+    txt = j.get("error") or ""
+    seed = [txt] + [str(x) for x in (j.get("error_detail") or "").splitlines()]
+    seed += [str(x) for x in (j.get("log") or [])[-40:]]
+    seed = [s for s in seed if s.strip()]
+    if "官方 API" in txt or "HTTP 4" in txt or "HTTP 5" in txt:
+        low = txt
+        if "100 页" in low or ("单文档上限" in low):
+            hint = _CLOUD_HINTS["limit"]
+        elif "队列已满" in low:
+            hint = "官方提交队列已满（免费额度或并发占满），等几分钟再重跑；急用可切本地引擎。"
+        elif "401" in low or "403" in low or "令牌" in low:
+            hint = _CLOUD_HINTS["auth"]
+        elif "500" in low or "Internal Server" in low:
+            hint = _CLOUD_HINTS["api"]
+        else:
+            hint = _CLOUD_HINTS["api"]
+        title = re.sub(r"（HTTP \d+）$", "", txt).strip()[:90] or "云端识别失败"
+        detail = (j.get("error_detail") or txt)[:400]
+    else:
+        title, detail, hint = explain_failure(j.get("error_code"), seed)
+        if not detail:
+            detail = txt[:400]
+    j["error"], j["error_detail"], j["error_hint"] = title, detail, hint
+    save_job(j)
+    return True
+
+
 def load_jobs() -> None:
+    migrated = 0
     for f in sorted(JOBS_DIR.glob("*.json")):
         try:
             j = json.loads(f.read_text(encoding="utf-8"))
@@ -287,7 +319,12 @@ def load_jobs() -> None:
             j["error_detail"] = f"上次状态：{j.get('stage') or '处理中'}　进度 {round((j.get('progress') or 0) * 100)}%"
             j["error_hint"] = "点「重跑」继续；整份文件会从头再处理一遍。"
             j["finished"] = now()
+            save_job(j)
+        elif _migrate_error(j):
+            migrated += 1
         _jobs[j["id"]] = j
+    if migrated:
+        print(f"[migrate] {migrated} 个历史失败任务补上了失败原因与建议")
 
 
 def pages_of(path: Path) -> int:
