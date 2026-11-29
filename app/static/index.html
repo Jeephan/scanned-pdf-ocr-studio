@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>扫描件 PDF · OCR 工作台</title>
 <link rel="icon" href="/favicon.ico" />
-<link rel="stylesheet" href="/static/style.css?v=r7" />
+<link rel="stylesheet" href="/static/style.css?v=r6" />
 </head>
 <body>
 <div class="bg-glow"></div>
@@ -95,7 +95,7 @@
           </select>
         </div>
         <div>
-          <label class="field-label">并发进程</label>
+          <label class="field-label">单任务线程（-j）</label>
           <div class="stepper">
             <button class="step-btn" id="jobsMinus">−</button>
             <span id="jobsVal">2</span>
@@ -129,8 +129,15 @@
   <!-- ============ 右栏 ============ -->
   <section class="main">
     <div class="stats">
-      <div class="stat"><div class="stat-num" id="stTotal">0</div><div class="stat-lbl">任务总数</div></div>
-      <div class="stat ok"><div class="stat-num" id="stDone">0</div><div class="stat-lbl">已完成</div></div>
+      <div class="stat clickable" id="cardTotal" data-filter="all" title="点击查看全部任务">
+        <div class="stat-num" id="stTotal">0</div><div class="stat-lbl">任务总数</div>
+      </div>
+      <div class="stat ok clickable" id="cardDone" data-filter="done" title="点击只显示已完成的任务">
+        <div class="stat-num" id="stDone">0</div><div class="stat-lbl">已完成</div>
+      </div>
+      <div class="stat bad clickable" id="cardError" data-filter="error" title="点击只显示失败的任务">
+        <div class="stat-num" id="stError">0</div><div class="stat-lbl">失败</div>
+      </div>
       <div class="stat"><div class="stat-num" id="stPages">0</div><div class="stat-lbl">已处理页数</div></div>
       <div class="stat"><div class="stat-num" id="stChars">0</div><div class="stat-lbl">生成字符</div></div>
     </div>
@@ -145,6 +152,14 @@
               <svg viewBox="0 0 24 24"><path d="M20 12a8 8 0 1 1-2.4-5.7"/><path d="M20 3v4h-4"/></svg>
             </button>
           </div>
+        </div>
+        <div class="filters" id="filters">
+          <button class="chip active" data-filter="all">全部 <b id="fAll">0</b></button>
+          <button class="chip" data-filter="active">进行中 <b id="fActive">0</b></button>
+          <button class="chip" data-filter="done">已完成 <b id="fDone">0</b></button>
+          <button class="chip bad" data-filter="error">失败 <b id="fError">0</b></button>
+          <button class="chip" data-filter="skipped">已跳过 <b id="fSkip">0</b></button>
+          <button class="chip retry" id="btnRetryFailed" hidden>↻ 一键重跑失败</button>
         </div>
         <div class="job-list" id="jobList">
           <div class="empty" id="emptyJobs">
@@ -191,6 +206,17 @@
           <div class="progress-line">
             <div class="bar"><div class="bar-fill" id="dBar"></div></div>
             <span class="stage" id="dStage">—</span>
+          </div>
+
+          <div class="err-box" id="dErrBox" hidden>
+            <div class="err-head"><i>!</i><b id="dErrTitle">失败原因</b></div>
+            <pre class="err-detail" id="dErrDetail" hidden></pre>
+            <p class="err-hint" id="dErrHint" hidden></p>
+            <div class="err-acts">
+              <button class="btn primary sm" id="btnErrRetry">重跑这个任务</button>
+              <button class="btn ghost sm" id="btnErrLocal">换本地引擎重跑</button>
+              <button class="btn ghost sm" id="btnErrLog">看运行日志</button>
+            </div>
           </div>
 
           <div class="tabs" id="tabs">
@@ -279,7 +305,7 @@
                placeholder="粘贴令牌；留空则沿用已保存的令牌">
         <button class="btn icon sm" id="cfgEye" title="显示/隐藏">👁</button>
       </div>
-      <p class="muted tiny">获取：打开 <a href="https://aistudio.baidu.com/paddleocr" target="_blank" rel="noopener">AI Studio · PaddleOCR</a> → 右上角 API → 复制示例代码里的 TOKEN。免费额度按天计，令牌写入 <code>data/config.json</code>（Docker 为 <code>/data/config.json</code>），仅本机可读。</p>
+      <p class="muted tiny">获取：打开 <a href="https://aistudio.baidu.com/paddleocr" target="_blank" rel="noopener">AI Studio · PaddleOCR</a> → 右上角 API → 复制示例代码里的 TOKEN。免费额度按天计，令牌写入 <code>webui\config.json</code>，仅本机可读。</p>
 
       <div class="row2">
         <div>
@@ -317,6 +343,6 @@
   </div>
 </div>
 
-<script src="/static/app.js?v=r7"></script>
+<script src="/static/app.js?v=r6"></script>
 </body>
 </html>

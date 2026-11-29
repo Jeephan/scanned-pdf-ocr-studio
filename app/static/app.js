@@ -8,6 +8,9 @@ const S = {
   textLoaded: {},
   engine: 'rapidocr',
   jobsCount: 2,
+  filter: 'all',        // all / active / done / error / skipped
+  wantJob: null,
+  limit: 10,
   polling: null,
   lastLogSig: '',
   cfg: null,
@@ -239,31 +242,78 @@ async function uploadFiles(files) {
 }
 
 /* ================= 列表渲染 ================= */
+const FILTERS = {
+  all: () => true,
+  active: (j) => j.status === 'running' || j.status === 'queued',
+  done: (j) => j.status === 'done',
+  error: (j) => j.status === 'error',
+  skipped: (j) => j.status === 'skipped',
+};
+const FILTER_EMPTY = {
+  all: ['还没有任务', '先在左侧添加 PDF 文件'],
+  active: ['当前没有进行中的任务', '提交文件后这里会显示排队与识别进度'],
+  done: ['还没有完成的任务', '识别完成后可按引擎、页数、字符数复核'],
+  error: ['没有失败任务', '若有任务失败，这里会列出原因与建议'],
+  skipped: ['没有被跳过的任务', '已含文本层的 PDF 会跳过并记在这里'],
+};
+
+function setFilter(f) {
+  if (!FILTERS[f]) f = 'all';
+  S.filter = f;
+  document.querySelectorAll('#filters .chip[data-filter]').forEach(c => c.classList.toggle('active', c.dataset.filter === f));
+  document.querySelectorAll('.stat.clickable').forEach(c => c.classList.toggle('active', c.dataset.filter === f));
+  renderJobs();
+}
+
+document.querySelectorAll('#filters .chip[data-filter]').forEach(c => c.onclick = () => setFilter(c.dataset.filter));
+document.querySelectorAll('.stat.clickable').forEach(c => c.onclick = () => {
+  setFilter(c.dataset.filter);
+  $('jobList').scrollTop = 0;
+});
+
 function renderJobs() {
   const list = $('jobList');
-  $('jobCount').textContent = S.jobs.length;
-  if (!S.jobs.length) {
-    list.innerHTML = `<div class="empty"><svg viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h10"/></svg><b>还没有任务</b><span>先在左侧添加 PDF 文件</span></div>`;
+  const c = {
+    all: S.jobs.length,
+    active: S.jobs.filter(j => j.status === 'running' || j.status === 'queued').length,
+    done: S.jobs.filter(j => j.status === 'done').length,
+    error: S.jobs.filter(j => j.status === 'error').length,
+    skipped: S.jobs.filter(j => j.status === 'skipped').length,
+  };
+  $('fAll').textContent = c.all;
+  $('fActive').textContent = c.active;
+  $('fDone').textContent = c.done;
+  $('fError').textContent = c.error;
+  $('fSkip').textContent = c.skipped;
+  const btnRF = $('btnRetryFailed');
+  btnRF.hidden = c.error === 0;
+  btnRF.textContent = `↻ 一键重跑失败 (${c.error})`;
+
+  const vis = S.jobs.filter(FILTERS[S.filter] || FILTERS.all);
+  $('jobCount').textContent = S.filter === 'all' ? c.all : `${vis.length} / ${c.all}`;
+  if (!vis.length) {
+    const [t1, t2] = FILTER_EMPTY[S.filter] || FILTER_EMPTY.all;
+    list.innerHTML = `<div class="empty"><svg viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h10"/></svg><b>${t1}</b><span>${t2}</span></div>`;
     return;
   }
-  list.innerHTML = S.jobs.map(j => {
+  list.innerHTML = vis.map(j => {
     const pct = j.status === 'done' ? 100 : Math.round((j.progress || 0) * 100);
     const sub = j.status === 'done'
       ? `${j.pages_out || 0} 页 · ${fmt.sec(j.duration)} · ${fmt.size(j.size_out)}`
       : j.status === 'running'
         ? `${j.stage || '识别中'} · ${pct}%`
         : j.status === 'error'
-          ? (j.error || '失败')
-          : j.status === 'skipped' ? '已含文本层' : '等待处理';
+          ? `${j.error || '失败'}${j.error_hint ? ' · 可重跑' : ''}`
+          : j.status === 'skipped' ? (j.error || '已含文本层') : '等待处理';
     return `<div class="job ${S.selected === j.id ? 'selected' : ''}" data-id="${j.id}">
       <div class="job-top">
         <div style="min-width:0">
           <div class="job-name" title="${esc(j.name)}">${esc(j.name)}</div>
-          <div class="job-sub">${esc(sub)}</div>
+          <div class="job-sub" title="${esc(sub)}">${esc(sub)}</div>
         </div>
         <span class="badge ${j.status}">${STATUS_TXT[j.status] || j.status}</span>
       </div>
-      <div class="job-prog ${j.status === 'running' ? 'run' : ''}"><i style="width:${pct}%"></i></div>
+      <div class="job-prog ${j.status === 'running' ? 'run' : ''} ${j.status === 'error' ? 'bad' : ''}" ${j.status === 'error' ? 'hidden' : ''}><i style="width:${pct}%"></i></div>
     </div>`;
   }).join('');
   list.querySelectorAll('.job').forEach(el => el.onclick = () => selectJob(el.dataset.id));
@@ -314,7 +364,28 @@ function refreshDetail(force = false) {
   $('btnDownload').hidden = !(j.status === 'done' && !isMd);
   $('btnDownloadMd').hidden = !(j.status === 'done' && isMd);
   $('btnDownloadTxt').hidden = !(j.status === 'done' && j.sidecar);
-  $('btnRetry').style.display = (j.status === 'error' || j.status === 'skipped') ? '' : 'none';
+  if (j.status === 'error' && j.error) $('dStage').textContent = j.error;
+
+  // 失败原因：一句话 + 原始报错 + 建议 + 一键重跑
+  const showErr = (j.status === 'error' || j.status === 'skipped') && (j.error || j.error_detail);
+  $('dErrBox').hidden = !showErr;
+  if (showErr) {
+    $('dErrTitle').textContent = j.error || '任务未完成';
+    const det = (j.error_detail || '').trim();
+    $('dErrDetail').hidden = !det;
+    $('dErrDetail').textContent = det;
+    const hint = (j.error_hint || '').trim();
+    $('dErrHint').hidden = !hint;
+    $('dErrHint').textContent = hint ? '建议：' + hint : '';
+    const isErr = j.status === 'error';
+    $('btnErrRetry').hidden = !isErr;
+    $('btnErrRetry').textContent = '重跑这个任务';
+    $('btnErrLocal').hidden = !isErr;
+    $('btnErrLocal').textContent = j.engine === 'api' ? '改用本地引擎重跑'
+      : (j.engine === 'rapidocr' ? '改用 Tesseract 重跑' : '改用 RapidOCR 重跑');
+  }
+  $('btnRetry').style.display = (j.status === 'error' || j.status === 'skipped' || j.status === 'done') ? '' : 'none';
+  $('btnRetry').textContent = j.status === 'skipped' ? '勾选重做后重跑' : '重跑';
 
   if (j.status === 'done') {
     S.pages = j.pages_out || j.pages || 1;
@@ -329,16 +400,46 @@ function refreshDetail(force = false) {
     $('logBody').textContent = lines.join('\n') || '（暂无输出）';
     autoScrollLog();
   }
-  if (j.status === 'error' && j.error) $('dStage').textContent = j.error;
 }
 
 $('btnDownload').onclick = () => { if (S.selected) location.href = `/api/jobs/${S.selected}/download?kind=pdf`; };
 $('btnDownloadMd').onclick = () => { if (S.selected) location.href = `/api/jobs/${S.selected}/download?kind=md`; };
 $('btnDownloadTxt').onclick = () => { if (S.selected) location.href = `/api/jobs/${S.selected}/download?kind=txt`; };
-$('btnRetry').onclick = async () => {
+async function retryOne(engine = '', extra = {}) {
   if (!S.selected) return;
-  try { await api.post(`/api/jobs/${S.selected}/retry`); toast('已重新提交', 'info'); pollOnce(); }
-  catch (e) { toast(e.detail || '重跑失败', 'err'); }
+  const q = engine ? `?engine=${encodeURIComponent(engine)}` : '';
+  const body = Object.keys(extra).length ? extra : null;
+  try {
+    await api.post(`/api/jobs/${S.selected}/retry${q}`, body);
+    toast(engine ? '已换引擎，重新排队' : (body && body.redo ? '已开启“重做文本层”，重新排队' : '已重新排队'), 'info');
+    setFilter('all');
+    await pollOnce(); await refreshStatus();
+  } catch (e) { toast(e.detail || '重跑失败', 'err'); }
+}
+$('btnRetry').onclick = () => {
+  const j = S.jobs.find(x => x.id === S.selected);
+  retryOne('', j && j.status === 'skipped' ? { redo: true } : {});
+};
+$('btnErrRetry').onclick = () => {
+  const j = S.jobs.find(x => x.id === S.selected);
+  retryOne('', j && j.status === 'skipped' ? { redo: true } : {});
+};
+$('btnErrLocal').onclick = () => {
+  const j = S.jobs.find(x => x.id === S.selected);
+  retryOne(j && j.engine === 'rapidocr' ? 'tesseract' : 'rapidocr');
+};
+$('btnErrLog').onclick = () => setTab('log');
+
+$('btnRetryFailed').onclick = async () => {
+  const n = S.jobs.filter(j => j.status === 'error').length;
+  if (!n) return toast('当前没有失败任务', 'info');
+  if (!confirm(`将把 ${n} 个失败任务重新放回队列（原文件保留，从头识别）。继续吗？`)) return;
+  try {
+    const r = await api.post('/api/jobs/retry-failed', {});
+    toast(`已重新排队 ${r.queued} 个任务` + (r.skipped && r.skipped.length ? `，${r.skipped.length} 个跳过` : ''), 'ok', 4200);
+    setFilter('active');
+    await pollOnce(); await refreshStatus();
+  } catch (e) { toast(e.detail || '批量重跑失败', 'err'); }
 };
 $('btnDelete').onclick = async () => {
   if (!S.selected) return;
@@ -485,6 +586,11 @@ async function pollOnce() {
     const prevDone = new Set((S.jobs || []).filter(j => j.status === 'done').map(j => j.id));
     S.jobs = jobs;
     renderJobs();
+    if (S.wantJob) {
+      const want = S.wantJob;
+      S.wantJob = null;
+      if (jobs.some(j => j.id === want)) selectJob(want);
+    }
     if (S.selected) {
       const j = jobs.find(x => x.id === S.selected);
       if (j) {
@@ -497,7 +603,7 @@ async function pollOnce() {
     const running = jobs.filter(j => j.status === 'running').length;
     const queued = jobs.filter(j => j.status === 'queued').length;
     const pill = $('queuePill');
-    pill.textContent = running ? `执行中 ${running} / ${running + queued}` : queued ? `排队 ${queued}` : '空闲';
+    pill.textContent = (running || queued) ? `执行 ${running} · 排队 ${queued} · 上限 ${S.limit}` : `空闲 · 上限 ${S.limit}`;
     pill.classList.toggle('busy', running > 0 || queued > 0);
   } catch {
     $('serverPill').className = 'pill off';
@@ -508,12 +614,19 @@ async function pollOnce() {
 async function refreshStatus() {
   try {
     const st = await api.get('/api/status');
+    S.limit = (st.queue && st.queue.limit) || S.limit;
+    const freeMb = st.mem && st.mem.free_mb;
+    const memTxt = freeMb == null ? '' : ` · 可用 ${(freeMb / 1024).toFixed(1)} GB`;
     $('serverPill').className = 'pill on';
-    $('serverPill').querySelector('span').textContent = `服务运行中 · 本机`;
+    $('serverPill').querySelector('span').textContent = `服务运行中${memTxt}`;
+    $('serverPill').title = `并发上限 ${S.limit} · 单任务线程 ${(st.queue && st.queue.threads) || 2}`
+      + (freeMb == null ? '' : ` · 当前可用内存 ${freeMb} MB`);
     $('stTotal').textContent = fmt.num(st.stats.total);
     $('stDone').textContent = fmt.num(st.stats.done);
+    $('stError').textContent = fmt.num(st.stats.error);
     $('stPages').textContent = fmt.num(st.stats.pages);
     $('stChars').textContent = fmt.num(st.stats.chars);
+    $('cardError').classList.toggle('alert', (st.stats.error || 0) > 0);
     $('outDir').textContent = st.out_dir;
     $('outDir').title = st.out_dir;
     const v = st.versions;
@@ -534,7 +647,12 @@ $('btnOpenOut').onclick = async () => {
 };
 
 /* ================= 启动 ================= */
+const QS = new URLSearchParams(location.search);
+S.wantJob = QS.get('job') || null;
+
 (async function init() {
+  const qf = QS.get('filter');
+  if (qf && FILTERS[qf]) setFilter(qf);
   await refreshStatus();
   await loadConfig();
   await pollOnce();

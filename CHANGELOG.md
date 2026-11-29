@@ -2,6 +2,21 @@
 
 遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号用 `MAJOR.MINOR.PATCH`。
 
+## [0.9.1] — 2026-11-29
+
+### 新增
+- **失败原因可读**：10 类本地错误自动归类（密码保护 / PDF 结构损坏 / 原文件被占用 / Ghostscript / PDF/A 转换 / 磁盘满 / 内存不足 / tessdata 缺失 / RapidOCR 初始化 / 参数不支持），并给出处理建议；退出码 2/3/4 有专门话术。云端错误按 `kind`（auth/rate/limit/time/net/format/api/job/font）给建议。
+- **错误三字段**：任务记录新增 `error`（一句话原因）、`error_detail`（清洗后的原始报错，剔除 traceback 栈帧）、`error_hint`（建议）；`/api/status` 与任务列表同步下发。
+- **一键重跑**：`POST /api/jobs/{id}/retry`（可选 `engine` / `redo`）与 `POST /api/jobs/retry-failed`（批量重排所有失败任务，可指定 `ids`）；界面提供「↻ 一键重跑失败 (N)」「改用 Tesseract 重跑」。
+- **顶部数据面板**：5 张卡（任务总数 / 已完成 / **失败** / 处理页数 / 生成字符）+ 队列胶囊（全部 / 进行中 / 已完成 / 失败 / 已跳过），点卡片或胶囊即筛选，失败卡红框告警；支持 `?filter=error` / `?job=<id>` 深链。
+- **失败详情横幅**：一句话原因、原始报错、建议、三个快捷操作（重跑 / 换引擎 / 看日志）。
+- **并发提到 10**：`OCRUI_MAX_CONCURRENT`（默认 10）、`OCRUI_JOB_THREADS`（单任务 `-j`，默认 4）+ 内存闸门（`OCRUI_MEM_PER_JOB` 380、`OCRUI_MIN_FREE_MB` 180、`OCRUI_MEM_WAIT` 240）：内存不足时任务转「等待内存」排队而不是报错，第一个任务永远放行，避免整队列卡死。
+
+### 改进
+- `/api/status` 的引擎版本号改为 600s 缓存（原来每次轮询起 4 个子进程，满载时把面板拖慢）；新增 `queue{queued,threads}` 与 `mem{free_mb,per_job_mb,min_free_mb}`，面板显示「可用 x.x GB」。
+- 服务重启时，上次处于 queued/running 的任务标记为失败并写明「服务重启，任务被中断 / 上次状态 / 进度 x% / 点重跑继续」，不再无声挂住。
+- 退出码 0 但输出文件不存在时，明确报「引擎正常退出但没有生成输出文件」。
+
 ## [0.9.0] — 2026-11-26
 
 首个公开版本。

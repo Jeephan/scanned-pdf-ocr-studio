@@ -41,7 +41,6 @@ OUT_DIR = DATA / "output"
 STATIC = WEB / "static"
 CFG_PATH = DATA / "config.json"
 USER_WORDS = Path(os.environ.get("OCRUI_USER_WORDS") or (DATA / "user_words.txt"))
-
 _DEFAULT_CFG = {
     "paddle": {
         "base_url": CLOUD_BASE,
@@ -103,11 +102,160 @@ os.environ.setdefault("OMP_NUM_THREADS", "2")
 for p in (JOBS_DIR, UPL_DIR, OUT_DIR):
     p.mkdir(parents=True, exist_ok=True)
 
-MAX_CONCURRENT = 2
+def _env_int(name: str, default: int) -> int:
+    try:
+        return max(1, int(os.environ.get(name, "") or default))
+    except (TypeError, ValueError):
+        return default
+
+
+# 队列并发（同时处理的文件数）；任务线程数（单个 ocrmypdf 的 -j）
+MAX_CONCURRENT = _env_int("OCRUI_MAX_CONCURRENT", 10)
+MAX_JOB_THREADS = _env_int("OCRUI_JOB_THREADS", 4)
+MEM_PER_JOB_MB = _env_int("OCRUI_MEM_PER_JOB", 380)     # 单任务经验峰值
+MIN_FREE_MB = _env_int("OCRUI_MIN_FREE_MB", 180)        # 留给系统/前端的余量
+MEM_WAIT_TIMEOUT = _env_int("OCRUI_MEM_WAIT", 240)      # 等内存的上限（秒）
+
 _sem = threading.Semaphore(MAX_CONCURRENT)
 _jobs: dict[str, dict] = {}
 _lock = threading.Lock()
 _thumb_cache: dict[tuple[str, int, str], bytes] = {}
+_ver_cache: dict[str, str] = {}
+_ver_ts: float = 0.0
+
+
+def avail_mb() -> int | None:
+    """当前可用物理内存（MB，含 standby），取不到时返回 None。"""
+    try:
+        if sys.platform == "win32":
+            import ctypes
+
+            class _MemStat(ctypes.Structure):
+                _fields_ = [("dwLength", ctypes.c_ulong), ("dwMemoryLoad", ctypes.c_ulong),
+                            ("ullTotalPhys", ctypes.c_ulonglong), ("ullAvailPhys", ctypes.c_ulonglong),
+                            ("ullTotalPageFile", ctypes.c_ulonglong), ("ullAvailPageFile", ctypes.c_ulonglong),
+                            ("ullTotalVirtual", ctypes.c_ulonglong), ("ullAvailVirtual", ctypes.c_ulonglong),
+                            ("ullAvailExtendedVirtual", ctypes.c_ulonglong)]
+
+            m = _MemStat()
+            m.dwLength = ctypes.sizeof(_MemStat)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(m)):
+                return int(m.ullAvailPhys // 1048576)
+            return None
+        with open("/proc/meminfo", encoding="utf-8") as fh:
+            for line in fh:
+                if line.startswith("MemAvailable:"):
+                    return int(line.split()[1]) // 1024
+    except Exception:
+        return None
+    return None
+
+
+def wait_for_memory(j: dict) -> None:
+    """并发闸门：已有任务在跑、且可用内存不足以再挤一个任务时先排队，避免整机被 OCR 拖死。"""
+    others = sum(1 for x in _jobs.values() if x is not j and x.get("status") == "running")
+    if others == 0:                     # 第一个任务永远放行，保证队列不会整体卡住
+        return
+    need = MEM_PER_JOB_MB
+    t0 = time.time()
+    warned = False
+    while True:
+        free = avail_mb()
+        if free is None or free - MIN_FREE_MB >= need:
+            if warned:
+                j["log"].append(f"[mem] 内存已恢复（可用 {free} MB），继续执行")
+                j.pop("mem_wait", None)
+                save_job(j)
+            return
+        if time.time() - t0 > MEM_WAIT_TIMEOUT:
+            j["log"].append(f"[mem] 等待 {MEM_WAIT_TIMEOUT}s 仍只有 {free} MB 可用，强行开始（可能变慢）")
+            j.pop("mem_wait", None)
+            save_job(j)
+            return
+        if not warned or time.time() - t0 > 30:
+            t0 = time.time() if warned else t0
+            warned = True
+            j["status"] = "queued"
+            j["mem_wait"] = True
+            j["stage"] = f"等待内存（可用 {free} MB / 需 {need} MB）"
+            save_job(j)
+            j["log"].append(f"[mem] 可用内存 {free} MB 不足，稍后重试")
+        time.sleep(5)
+
+
+# ---- 失败原因归类：把 ocrmypdf/引擎的报错翻译成一句人话 + 一条建议 ----
+_ERR_RULES: list[tuple[re.Pattern, str, str]] = [
+    (re.compile(r"password|encrypted|is encrypted|security handler", re.I),
+     "PDF 有密码保护，引擎无法读取", "先用阅读器或 PDF 工具取消加密（另存为副本），再重新拖入。"),
+    (re.compile(r"not a valid PDF|startxref|Syntax Error|Data format error|damaged|damage|repair", re.I),
+     "PDF 文件结构损坏", "用 Acrobat/WPS 打开后“另存为”一份新 PDF 再试；原件已损坏则无法补文本层。"),
+    (re.compile(r"Permission denied|being used by another process|Errno 13|另一个程序正在使用", re.I),
+     "输出文件被别的程序占用", "关掉正在打开该 PDF 的阅读器，或关掉资源管理器的预览窗格，再重跑。"),
+    (re.compile(r"No such file|FileNotFound|cannot find the file|找不到指定的", re.I),
+     "输入文件已不在原路径", "原始文件可能被移动/删除，请重新上传一次。"),
+    (re.compile(r"Ghostscript|gs\b.*(fail|error)|PDF/A.*(fail|error)|pdfa", re.I),
+     "PDF/A 归档转换失败（Ghostscript）", "把输出格式切到“普通 PDF”再跑；或检查磁盘空间是否足够。"),
+    (re.compile(r"No space left|disk full|磁盘空间", re.I),
+     "磁盘空间不足", "清理输出目录所在磁盘后重跑。"),
+    (re.compile(r"MemoryError|bad_alloc|Out of memory|Cannot allocate|Killed|内存不足", re.I),
+     "内存不足，进程被终止", "关掉其他占内存的程序；或把「单任务线程」调小、减少同时提交的文件数。"),
+    (re.compile(r"tessdata|Failed loading language|Could not initialize tesseract|TESSDATA", re.I),
+     "Tesseract 语言包缺失或路径不对", "确认 env/share/tessdata 下有 chi_sim.traineddata；或改用 RapidOCR 引擎。"),
+    (re.compile(r"rapidocr|onnxruntime|DLL load failed|ImportError|ModuleNotFound", re.I),
+     "OCR 引擎初始化失败", "改用另一个引擎重跑；若两个都失败，说明本地运行环境损坏，需重装依赖。"),
+    (re.compile(r"Unsupported|not supported|unknown argument|unrecognized arguments|invalid choice", re.I),
+     "当前引擎不支持这组参数", "把「重做已有文本层」关掉，或改用 RapidOCR / Tesseract 中另一个引擎。"),
+]
+
+_ERR_LINE = re.compile(r"(?i)\b(error|failed|failure|exception|traceback|fatal|cannot|could not|"
+                       r"unable|denied|invalid|not found|no such)\b")
+
+_DETAIL_SKIP = re.compile(r"^(Traceback \(most recent call last\)|The above exception|File \"|\^+\s*$|raise )")
+
+
+def _clean_detail(lines: list[str]) -> str:
+    """去掉 traceback 的栈帧噪声，只留真正的报错行。"""
+    keep = []
+    for ln in lines:
+        s = ln.strip()
+        if not s or _DETAIL_SKIP.match(s):
+            continue
+        keep.append(s[:240])
+    out = "\n".join(keep[-6:])
+    return out[:900]
+
+
+def explain_failure(code: int | None, log: list[str]) -> tuple[str, str, str]:
+    """返回 (一句话原因, 原始报错行, 处理建议)。"""
+    clean = [re.sub(r"\x1b\[[0-9;]*m", "", ln).rstrip() for ln in log[-120:]]
+    hits = [ln for ln in clean if _ERR_LINE.search(ln)]
+    # 优先带上真正报错的那几行，去掉纯进度行
+    detail = _clean_detail(hits) or _clean_detail(clean[-8:])
+    blob = "\n".join(hits + clean[-8:])
+    for rx, title, hint in _ERR_RULES:
+        if rx.search(blob):
+            return title, detail, hint
+    if code is None:
+        return "任务异常中断", detail, "打开「运行日志」看完整输出，再点重跑。"
+    if code == 2:
+        return "OCR 参数不被接受（退出码 2）", detail, "调整输出格式/语言/线程后重跑，或改用另一种引擎。"
+    if code == 3:
+        return "输入文件读不出来（退出码 3）", detail, "确认文件未损坏、未被占用，重新上传。"
+    if code == 4:
+        return "输出文件写不进去（退出码 4）", detail, "检查输出目录权限与磁盘空间，或改「覆盖同名输出」重跑。"
+    return f"OCR 引擎异常退出（退出码 {code}）", detail, "打开「运行日志」看完整输出；可先换引擎重跑一次。"
+
+_CLOUD_HINTS = {
+    "auth": "令牌无效或过期，去「API 设置」重新粘贴并点「测试连接」；或临时改用本地引擎。",
+    "rate": "触发官方限流（免费额度或并发已满），等几分钟再重跑，或改用本地引擎。",
+    "limit": "官方单文档上限 100 页，先用 PDF 拆分工具切成几份再提交，或改用本地引擎（无页数限制）。",
+    "net": "网络或服务端不可达，稍后重试；涉密件建议直接用本地引擎。",
+    "timeout": "云端排队/识别超时，可在设置里调大「轮询总超时」，或换本地引擎。",
+    "format": "云端返回结构异常，多为服务端临时问题，稍后重跑即可。",
+    "api": "官方服务端报错（如队列已满、5xx），不是文件问题，稍后重跑或换本地引擎。",
+    "job": "云端识别任务失败，稍后重跑；连续失败请换本地引擎。",
+    "font": "缺少可用中文字体，无法在 PDF 上写字，请安装微软雅黑/宋体或文泉驿字体。",
+}
 
 STAGE_RULES = [
     ("正在分析页面", re.compile(r"facing|rotation|deskew|Rotating", re.I)),
@@ -134,7 +282,11 @@ def load_jobs() -> None:
             continue
         if j.get("status") in ("queued", "running"):
             j["status"] = "error"
-            j["error"] = "服务重启，任务中断，可重新提交"
+            j["stage"] = "失败"
+            j["error"] = "服务重启，任务被中断"
+            j["error_detail"] = f"上次状态：{j.get('stage') or '处理中'}　进度 {round((j.get('progress') or 0) * 100)}%"
+            j["error_hint"] = "点「重跑」继续；整份文件会从头再处理一遍。"
+            j["finished"] = now()
         _jobs[j["id"]] = j
 
 
@@ -198,18 +350,19 @@ def parser_line(j: dict, line: str) -> None:
 
 def run_job(j: dict) -> None:
     with _sem:
-        j["status"] = "running"
-        j["stage"] = "等待引擎启动"
-        j["started"] = now()
-        j["progress"] = 0.0
+        wait_for_memory(j)
+        j.update({"status": "running", "stage": "等待引擎启动", "started": now(), "progress": 0.0,
+                  "error": None, "error_detail": None, "error_hint": None, "error_code": None})
         save_job(j)
 
         src = Path(j["src_path"])
         out = Path(j["out_path"])
         txt = Path(j["txt_path"]) if j.get("txt_path") else None
 
+        threads = max(1, min(int(j.get("jobs") or 1), MAX_JOB_THREADS))
+        j["log"].append(f"[env] 队列并发上限 {MAX_CONCURRENT} · 本任务线程 {threads} · 可用内存 {avail_mb()} MB")
         args = ["ocrmypdf", "--deskew", "--rotate-pages",
-                "--output-type", j["output_type"], "-j", str(j["jobs"]),
+                "--output-type", j["output_type"], "-j", str(threads),
                 "--optimize", "0", "-v", "1"]
         if j["engine"] == "rapidocr":
             args += ["--ocr-engine", "rapidocr"]
@@ -256,15 +409,29 @@ def run_job(j: dict) -> None:
                 j["status"] = "skipped"
                 j["stage"] = "已有文本层"
                 j["error"] = "该 PDF 已含文本层，未做重复 OCR（可开启“重做文本层”后再试）"
+                j["error_detail"] = "ocrmypdf 检测到页面已有可提取文本（--skip-text 行为）"
+                j["error_hint"] = "勾选「重做已有文本层」再跑；若只想补扫描页，可把 PDF 拆分后单独处理。"
+                j["error_code"] = code
                 j["finished"] = now()
             else:
+                title, detail, hint = explain_failure(code, j["log"])
+                if code == 0 and not out.exists():
+                    title, hint = "引擎正常退出但没有生成输出文件", "检查输出目录是否可写、磁盘是否已满，然后重跑。"
                 j["status"] = "error"
                 j["stage"] = "失败"
-                j["error"] = f"OCRmyPDF 退出码 {code}"
+                j["error"] = title
+                j["error_detail"] = detail
+                j["error_hint"] = hint
+                j["error_code"] = code
                 j["finished"] = now()
+                j["log"].append(f"[err] {title}")
         except Exception as e:  # noqa: BLE001
+            title, detail, hint = explain_failure(None, j["log"])
             j["status"] = "error"
+            j["stage"] = "失败"
             j["error"] = f"{type(e).__name__}: {e}"
+            j["error_detail"] = detail or f"{type(e).__name__}: {e}"
+            j["error_hint"] = hint
             j["finished"] = now()
         finally:
             save_job(j)
@@ -276,7 +443,8 @@ def run_api_job(j: dict) -> None:
         cfg = get_config()["paddle"]
         t0 = time.time()
         j.update({"status": "running", "stage": "检查文件", "progress": 0.02,
-                  "started": now(), "log": [], "error": None})
+                  "started": now(), "log": [], "error": None, "error_detail": None,
+                  "error_hint": None, "error_code": None})
         save_job(j)
 
         src = Path(j["src_path"])
@@ -297,6 +465,8 @@ def run_api_job(j: dict) -> None:
                     j["status"] = "skipped"
                     j["stage"] = "已有文本层"
                     j["error"] = "该 PDF 已含文本层，未重复识别（可开启“重做文本层”后再试）"
+                    j["error_detail"] = "本地抽取到超过 80 个字符，判定已有可检索文本"
+                    j["error_hint"] = "勾选「重做已有文本层」再跑；或是这份 PDF 本来就不是扫描件。"
                     j["finished"] = now()
                     j["log"].append("[api] 跳过：检测到已有文本层")
                     save_job(j)
@@ -416,6 +586,9 @@ def run_api_job(j: dict) -> None:
             j["status"] = "error"
             j["stage"] = "失败"
             j["error"] = str(e)
+            j["error_code"] = e.kind
+            j["error_detail"] = "\n".join(j["log"][-4:])
+            j["error_hint"] = _CLOUD_HINTS.get(e.kind, "稍后重跑；仍失败请改用本地引擎。")
             j["duration"] = round(time.time() - t0, 1)
             j["finished"] = now()
             j["log"].append(f"[api] 失败（{e.kind}）：{e}")
@@ -423,6 +596,8 @@ def run_api_job(j: dict) -> None:
             j["status"] = "error"
             j["stage"] = "失败"
             j["error"] = f"{type(e).__name__}: {e}"
+            j["error_detail"] = "\n".join(j["log"][-4:])
+            j["error_hint"] = "这是程序侧异常（多为文件或字体问题），可先改用本地引擎重跑；仍失败请看运行日志。"
             j["duration"] = round(time.time() - t0, 1)
             j["finished"] = now()
             j["log"].append(f"[api] 异常：{type(e).__name__}: {e}")
@@ -436,16 +611,6 @@ app = FastAPI(title="Scanned-PDF OCR Studio", docs_url=None, redoc_url=None)
 @app.middleware("http")
 async def _no_cache_ui(request, call_next):
     """Serve UI assets with revalidation so a code update never shows stale CSS/JS."""
-    resp = await call_next(request)
-    p = request.url.path
-    if p == "/" or p.startswith("/static"):
-        resp.headers["Cache-Control"] = "no-cache, must-revalidate"
-    return resp
-
-
-@app.middleware("http")
-async def _no_cache_ui(request, call_next):
-    """界面文件（HTML/JS/CSS）一律要求浏览器回源校验，避免改了前端看到旧样式。"""
     resp = await call_next(request)
     p = request.url.path
     if p == "/" or p.startswith("/static"):
@@ -468,21 +633,33 @@ def status() -> dict[str, Any]:
         except Exception:
             return "未安装"
 
-    done = [j for j in _jobs.values() if j["status"] == "done"]
-    return {
-        "server": "ok",
-        "versions": {
+    # 版本号在一台机器上不会变，缓存 10 分钟：避免界面每次轮询都去起 4 个子进程（满载时会拖慢整个面板）
+    global _ver_cache, _ver_ts
+    if not _ver_cache or time.time() - _ver_ts > 600:
+        _ver_cache = {
             "ocrmypdf": ver(["ocrmypdf", "--version"]),
             "tesseract": ver(["tesseract", "--version"]),
             "ghostscript": ver(["gs", "--version"]),
             "qpdf": ver(["qpdf", "--version"]),
-        },
-        "queue": {"running": sum(1 for j in _jobs.values() if j["status"] == "running"),
-                  "limit": MAX_CONCURRENT},
+        }
+        _ver_ts = time.time()
+
+    done = [j for j in _jobs.values() if j["status"] == "done"]
+    st = {k: sum(1 for j in _jobs.values() if j.get("status") == k)
+          for k in ("queued", "running", "done", "error", "skipped")}
+    return {
+        "server": "ok",
+        "versions": _ver_cache,
+        "queue": {"running": st["running"], "queued": st["queued"],
+                  "limit": MAX_CONCURRENT, "threads": MAX_JOB_THREADS},
+        "mem": {"free_mb": avail_mb(), "per_job_mb": MEM_PER_JOB_MB, "min_free_mb": MIN_FREE_MB},
         "stats": {
             "total": len(_jobs),
             "done": len(done),
-            "error": sum(1 for j in _jobs.values() if j["status"] == "error"),
+            "error": st["error"],
+            "skipped": st["skipped"],
+            "running": st["running"],
+            "queued": st["queued"],
             "pages": sum(j.get("pages_out") or 0 for j in done),
             "chars": sum(j.get("chars") or 0 for j in done),
         },
@@ -654,18 +831,72 @@ def delete_job(jid: str) -> dict:
     return {"ok": True}
 
 
-@app.post("/api/jobs/{jid}/retry")
-def retry_job(jid: str) -> dict:
-    j = _jobs.get(jid)
-    if not j:
-        raise HTTPException(404, "任务不存在")
-    j.update({"status": "queued", "stage": "排队中", "progress": 0.0,
-              "error": None, "log": [], "duration": None, "finished": None,
-              "cloud_progress": None})
+_VALID_ENGINES = ("rapidocr", "tesseract", "api")
+
+
+def requeue(j: dict, engine: str | None = None, redo: bool | None = None) -> dict:
+    """把任务放回队列；engine 可换成另一个引擎（云端文档解析输出 .md，切回本地时改回 .pdf）。"""
+    if j.get("status") in ("running", "queued"):
+        raise HTTPException(409, "任务已在队列中，无需重跑")
+    if redo is not None:
+        j["redo"] = bool(redo)
+    if engine in _VALID_ENGINES and engine != j.get("engine"):
+        if engine == "api" and not get_config()["paddle"].get("token"):
+            raise HTTPException(400, "尚未配置 PaddleOCR 令牌，无法切到云端引擎")
+        j["engine"] = engine
+        if engine == "api":
+            j["api_model"] = j.get("api_model") or get_config()["paddle"].get("model") or "PP-OCRv6"
+        else:
+            j["api_model"] = ""
+            out = Path(j["out_path"])
+            if out.suffix.lower() == ".md":
+                j["out_path"] = str(out.with_suffix(".pdf"))
+            txt = Path(j["txt_path"]) if j.get("txt_path") else None
+            if txt and txt.suffix.lower() == ".md":
+                j["txt_path"] = str(txt.with_suffix(".txt"))
+            j["out_kind"] = "pdf"
+    if not Path(j["src_path"]).exists():
+        raise HTTPException(409, "原始文件已不存在，请重新上传")
+    j.update({"status": "queued", "stage": "排队中", "step": None, "progress": 0.0,
+              "error": None, "error_detail": None, "error_hint": None, "error_code": None,
+              "log": [], "duration": None, "finished": None, "started": None,
+              "cloud_progress": None, "cloud_job": None, "chars": 0})
+    j["log"].append(f"[retry] 重新排队 · 引擎 {j['engine']}")
     save_job(j)
     target = run_api_job if j.get("engine") == "api" else run_job
     threading.Thread(target=target, args=(j,), daemon=True).start()
-    return strip(j)
+    return j
+
+
+@app.post("/api/jobs/{jid}/retry")
+def retry_job(jid: str, engine: str = "", payload: dict | None = None) -> dict:
+    j = _jobs.get(jid)
+    if not j:
+        raise HTTPException(404, "任务不存在")
+    payload = payload or {}
+    eng = (engine or payload.get("engine") or "").strip() or None
+    redo = payload.get("redo")
+    return strip(requeue(j, eng, bool(redo) if redo is not None else None))
+
+
+@app.post("/api/jobs/retry-failed")
+def retry_failed(payload: dict | None = None) -> dict:
+    """一键重跑所有失败任务；可传 engine 把失败的云端任务改成本地引擎重跑。"""
+    payload = payload or {}
+    eng = (payload.get("engine") or "").strip() or None
+    ids = payload.get("ids") or [k for k, v in _jobs.items() if v.get("status") == "error"]
+    queued: list[str] = []
+    skipped: list[dict] = []
+    for jid in ids[:300]:
+        j = _jobs.get(jid)
+        if not j or j.get("status") != "error":
+            continue
+        try:
+            requeue(j, eng)
+            queued.append(jid)
+        except HTTPException as e:
+            skipped.append({"id": jid, "reason": e.detail})
+    return {"ok": True, "queued": len(queued), "ids": queued, "skipped": skipped}
 
 
 def job_pages_text(j: dict) -> list[str]:
