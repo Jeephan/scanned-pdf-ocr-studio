@@ -115,6 +115,8 @@ MAX_JOB_THREADS = _env_int("OCRUI_JOB_THREADS", 4)
 MEM_PER_JOB_MB = _env_int("OCRUI_MEM_PER_JOB", 380)     # 单任务经验峰值
 MIN_FREE_MB = _env_int("OCRUI_MIN_FREE_MB", 180)        # 留给系统/前端的余量
 MEM_WAIT_TIMEOUT = _env_int("OCRUI_MEM_WAIT", 240)      # 等内存的上限（秒）
+CLOUD_MAX_PAGES = _env_int("OCRUI_API_MAX_PAGES", 100)  # 官方单文档页数上限
+CLOUD_CHUNK_PAGES = _env_int("OCRUI_API_CHUNK", 90)     # 超限时每卷页数（留 10 页余量）
 API_CONCURRENT = _env_int("OCRUI_API_CONCURRENT", 1)    # 同时向官方 API 提交的任务数（官方按令牌限并发，>1 会 400 队列满）
 API_RETRY_WAIT = _env_int("OCRUI_API_RETRY_WAIT", 30)   # 被“队列已满”拒绝后的首次退避秒数
 
@@ -498,6 +500,154 @@ def _submit_with_retry(client, src: Path, model: str, payload: dict, j: dict) ->
     raise CloudError("提交重试仍失败", "api")
 
 
+# ---- 超过官方页数上限时：自动分卷 → 逐卷识别 → 合并成一个 PDF ----
+def _split_pdf_parts(src: Path, part_dir: Path, chunk: int) -> list[tuple[Path, int, int]]:
+    """把 PDF 按 chunk 页切成若干卷，返回 [(分卷路径, 起始页码, 结束页码)]（页码从 1 开始）。"""
+    import pikepdf
+
+    part_dir.mkdir(parents=True, exist_ok=True)
+    parts: list[tuple[Path, int, int]] = []
+    with pikepdf.open(src) as pdf:
+        total = len(pdf.pages)
+        n = 0
+        for lo in range(0, total, chunk):
+            hi = min(total, lo + chunk)
+            n += 1
+            part = pikepdf.new()
+            for i in range(lo, hi):
+                part.pages.append(pdf.pages[i])
+            dst = part_dir / f"part{n}.pdf"
+            part.save(dst)
+            part.close()
+            parts.append((dst, lo + 1, hi))
+    return parts
+
+
+def _merge_pdfs(parts: list[Path], dst: Path) -> None:
+    """按顺序把多卷 PDF 合成一个（文本层随页保留）。"""
+    import pikepdf
+
+    merged = pikepdf.new()
+    for p in parts:
+        with pikepdf.open(p) as pdf:
+            for pg in pdf.pages:
+                merged.pages.append(pg)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    merged.save(dst)
+    merged.close()
+
+
+def _api_pdf_one(client: PaddleClient, cfg: dict, model: str, payload: dict,
+                 src_pdf: Path, out_pdf: Path, j: dict, page_offset: int,
+                 part_no: int, part_total: int, p_lo: float, p_hi: float) -> list[str]:
+    """把一份（整份或某一卷）PDF 提交云端、回收结果、写文本层到 out_pdf，返回逐页文本。"""
+    tag = f"（第 {part_no}/{part_total} 卷）" if part_total > 1 else ""
+    j["stage"] = f"上传到云端{tag}"
+    j["progress"] = p_lo
+    save_job(j)
+    job_id = _submit_with_retry(client, src_pdf, model, payload, j)
+    j["cloud_job"] = job_id
+    j["log"].append(f"[api] 云端任务已创建：{job_id}{tag}")
+    j["stage"] = "云端识别中"
+    save_job(j)
+
+    def on_prog(state: str, ep: dict) -> None:
+        total = ep.get("totalPages") or 0
+        done = ep.get("extractedPages") or 0
+        if total:
+            j["progress"] = p_lo + (p_hi - p_lo) * 0.8 * min(1.0, done / total)
+        if state == "pending":
+            j["stage"] = f"云端排队{tag}"
+        elif state == "running":
+            j["stage"] = f"云端识别 {done}/{total} 页{tag}" if total else f"云端识别中{tag}"
+        if done and j.get("cloud_progress") != done:
+            j["cloud_progress"] = done
+            j["log"].append(f"[api] 已识别 {done}/{total or '?'} 页{tag}")
+        save_job(j)
+
+    data = client.wait(job_id, on_prog)
+    json_url = (data.get("resultUrl") or {}).get("jsonUrl")
+    if not json_url:
+        raise CloudError("云端未返回结果地址（resultUrl.jsonUrl）", "format")
+    j["stage"] = f"下载识别结果{tag}"
+    save_job(j)
+    jsonl = client.fetch_jsonl(json_url)
+    j["log"].append(f"[api] 本卷结果已下载：{len(jsonl)} 条记录{tag}")
+
+    pages = parse_ocr_pages(jsonl)
+    if not pages:
+        raise CloudError("云端未返回任何页面结果", "format")
+    sizes = page_box_pt(src_pdf)
+    overlays: dict[int, bytes] = {}
+    anchor: tuple[float, float, float, float] | None = None
+    for i, pg in enumerate(pages):
+        if i >= len(sizes):
+            break
+        w_pt, h_pt = sizes[i]
+        if anchor and abs(anchor[0] - w_pt) < 1 and abs(anchor[1] - h_pt) < 1:
+            img_w, img_h = anchor[2], anchor[3]
+        else:
+            sz = image_size_of(pg.get("inputImage") or pg.get("ocrImage"),
+                               timeout=cfg.get("request_timeout", 180))
+            if sz:
+                img_w, img_h = sz
+                j["log"].append(f"[api] 第 {page_offset + i + 1} 页图像 {int(img_w)}×{int(img_h)} px")
+            else:      # 兜底：官方按 200 DPI 渲染页面
+                img_w, img_h = w_pt * 200 / 72, h_pt * 200 / 72
+                j["log"].append(f"[api] 第 {page_offset + i + 1} 页尺寸未知，按 200 DPI 估算")
+            anchor = (w_pt, h_pt, img_w, img_h)
+        overlays[i] = build_page_overlay(w_pt, h_pt, pg["lines"], img_w, img_h)
+        j["log"].append(f"[api] 第 {page_offset + i + 1} 页：{len(pg['lines'])} 行文本已生成{tag}")
+        j["progress"] = p_lo + (p_hi - p_lo) * (0.8 + 0.2 * (i + 1) / max(1, len(pages)))
+        save_job(j)
+
+    j["stage"] = f"写入文本层{tag}"
+    save_job(j)
+    merge_overlays(src_pdf, out_pdf, overlays)
+    return text_of(out_pdf)
+
+
+def _api_md_one(client: PaddleClient, cfg: dict, model: str, payload: dict,
+                src_pdf: Path, j: dict, page_offset: int, part_no: int,
+                part_total: int, p_lo: float, p_hi: float) -> list[str]:
+    """文档解析模型（Markdown 输出）的同一套提交/轮询/下载逻辑，返回逐页 Markdown。"""
+    tag = f"（第 {part_no}/{part_total} 卷）" if part_total > 1 else ""
+    j["stage"] = f"上传到云端{tag}"
+    j["progress"] = p_lo
+    save_job(j)
+    job_id = _submit_with_retry(client, src_pdf, model, payload, j)
+    j["cloud_job"] = job_id
+    j["log"].append(f"[api] 云端任务已创建：{job_id}{tag}")
+    j["stage"] = "云端解析中"
+    save_job(j)
+
+    def on_prog(state: str, ep: dict) -> None:
+        total = ep.get("totalPages") or 0
+        done = ep.get("extractedPages") or 0
+        if total:
+            j["progress"] = p_lo + (p_hi - p_lo) * 0.85 * min(1.0, done / total)
+        if state == "pending":
+            j["stage"] = f"云端排队{tag}"
+        elif state == "running":
+            j["stage"] = f"云端解析 {done}/{total} 页{tag}" if total else f"云端解析中{tag}"
+        save_job(j)
+
+    data = client.wait(job_id, on_prog)
+    json_url = (data.get("resultUrl") or {}).get("jsonUrl")
+    if not json_url:
+        raise CloudError("云端未返回结果地址（resultUrl.jsonUrl）", "format")
+    j["stage"] = f"下载解析结果{tag}"
+    save_job(j)
+    jsonl = client.fetch_jsonl(json_url)
+    md_pages = parse_md_pages(jsonl)
+    if not md_pages:
+        raise CloudError("云端未返回任何解析内容", "format")
+    j["log"].append(f"[api] 本卷解析结果已下载：{len(md_pages)} 页{tag}")
+    j["progress"] = p_hi
+    save_job(j)
+    return md_pages
+
+
 def run_api_job(j: dict) -> None:
     """PaddleOCR 官方 API（云端）：上传 → 轮询 → 下载结果 → 合成文本层 / 输出 Markdown。"""
     with _sem:
@@ -516,8 +666,6 @@ def run_api_job(j: dict) -> None:
         j["log"].append(f"[env] 云端并发上限 {API_CONCURRENT}（超过会排队，避免官方判“队列已满”）")
         _api_sem.acquire()
         try:
-            if (j.get("pages") or 0) > 100:
-                raise CloudError("官方 API 单文档上限 100 页，请先拆分 PDF 再提交", "limit")
 
             if not j.get("redo"):
                 try:
@@ -542,73 +690,49 @@ def run_api_job(j: dict) -> None:
                 "useDocOrientationClassify": bool(cfg.get("orientation")),
                 "useDocUnwarping": bool(cfg.get("unwarp")),
             }
-            j["stage"] = "上传到云端"
-            j["progress"] = 0.05
-            save_job(j)
-            job_id = _submit_with_retry(client, src, model, payload, j)
-            j["cloud_job"] = job_id
-            j["log"].append(f"[api] 云端任务已创建：{job_id}")
-            j["stage"] = "云端识别中"
-            save_job(j)
-
-            def on_prog(state: str, ep: dict) -> None:
-                total = ep.get("totalPages") or j.get("pages") or 0
-                done = ep.get("extractedPages") or 0
-                if total:
-                    j["progress"] = 0.05 + 0.68 * min(1.0, done / total)
-                if state == "pending":
-                    j["stage"] = "云端排队"
-                elif state == "running":
-                    j["stage"] = f"云端识别 {done}/{total} 页" if total else "云端识别中"
-                if done and j.get("cloud_progress") != done:
-                    j["cloud_progress"] = done
-                    j["log"].append(f"[api] 已识别 {done}/{total or '?'} 页")
+            total_pages = j.get("pages") or pages_of(src) or 0
+            part_dir = JOBS_DIR.parent / "tmp" / j["id"]
+            if total_pages > CLOUD_MAX_PAGES:
+                j["stage"] = "拆分分卷"
                 save_job(j)
+                parts = _split_pdf_parts(src, part_dir, CLOUD_CHUNK_PAGES)
+                j["split_parts"] = len(parts)
+                j["log"].append(f"[split] 全文 {total_pages} 页，超过官方 {CLOUD_MAX_PAGES} 页上限，"
+                                f"自动拆成 {len(parts)} 卷（每卷 ≤{CLOUD_CHUNK_PAGES} 页），识别完再合并")
+            else:
+                parts = [(src, 1, total_pages or 1)]
 
-            data = client.wait(job_id, on_prog)
-            json_url = (data.get("resultUrl") or {}).get("jsonUrl")
-            if not json_url:
-                raise CloudError("云端未返回结果地址（resultUrl.jsonUrl）", "format")
-            j["stage"] = "下载识别结果"
-            j["progress"] = 0.75
-            save_job(j)
-            jsonl = client.fetch_jsonl(json_url)
-            j["log"].append(f"[api] 结果已下载：{len(jsonl)} 条记录")
-
+            n_parts = len(parts)
+            done_pages = 0
             if is_ocr_model(model):
-                pages = parse_ocr_pages(jsonl)
-                if not pages:
-                    raise CloudError("云端未返回任何页面结果", "format")
-                sizes = page_box_pt(src)
-                overlays: dict[int, bytes] = {}
-                anchor: tuple[float, float, float, float] | None = None
-                for i, pg in enumerate(pages):
-                    if i >= len(sizes):
-                        break
-                    w_pt, h_pt = sizes[i]
-                    if anchor and abs(anchor[0] - w_pt) < 1 and abs(anchor[1] - h_pt) < 1:
-                        img_w, img_h = anchor[2], anchor[3]
+                outs: list[Path] = []
+                all_text: list[str] = []
+                for k, (psrc, a, b) in enumerate(parts, 1):
+                    span = max(1, b - a + 1)
+                    p_lo = 0.05 + 0.68 * done_pages / max(1, total_pages)
+                    p_hi = 0.05 + 0.68 * (done_pages + span) / max(1, total_pages)
+                    if out is None:
+                        raise CloudError("输出路径缺失", "format")
+                    if n_parts == 1:
+                        tmp_out = out
                     else:
-                        sz = image_size_of(pg.get("inputImage") or pg.get("ocrImage"),
-                                           timeout=cfg.get("request_timeout", 180))
-                        if sz:
-                            img_w, img_h = sz
-                            j["log"].append(f"[api] 第 {i + 1} 页图像 {int(img_w)}×{int(img_h)} px")
-                        else:      # 兜底：官方按 200 DPI 渲染页面
-                            img_w, img_h = w_pt * 200 / 72, h_pt * 200 / 72
-                            j["log"].append(f"[api] 第 {i + 1} 页尺寸未知，按 200 DPI 估算")
-                        anchor = (w_pt, h_pt, img_w, img_h)
-                    overlays[i] = build_page_overlay(w_pt, h_pt, pg["lines"], img_w, img_h)
-                    j["log"].append(f"[api] 第 {i + 1}/{len(pages)} 页：{len(pg['lines'])} 行文本已生成")
-                    j["progress"] = 0.75 + 0.2 * (i + 1) / max(1, len(pages))
-                    save_job(j)
+                        tmp_out = part_dir / f"part{k}_ocr.pdf"
+                        j["log"].append(f"[split] 第 {k}/{n_parts} 卷：第 {a}-{b} 页（共 {span} 页）")
+                    all_text += _api_pdf_one(client, cfg, model, payload, psrc, tmp_out,
+                                             j, a - 1, k, n_parts, p_lo, p_hi)
+                    outs.append(tmp_out)
+                    done_pages += span
 
-                j["stage"] = "写入文本层"
-                save_job(j)
-                if out is None:
-                    raise CloudError("输出路径缺失", "format")
-                merge_overlays(src, out, overlays)
-                pages_text = text_of(out)
+                if n_parts > 1:
+                    j["stage"] = "合并分卷"
+                    j["progress"] = 0.76
+                    save_job(j)
+                    _merge_pdfs(outs, out)
+                    j["log"].append(f"[split] 已把 {n_parts} 卷合并为一个 PDF：{out.name}")
+                    pages_text = text_of(out)
+                else:
+                    pages_text = all_text
+
                 j["text_pages"] = pages_text
                 j["out_kind"] = "pdf"
                 j["pages_out"] = pages_of(out)
@@ -618,26 +742,39 @@ def run_api_job(j: dict) -> None:
                     txt.write_text("\n".join(f"—— 第 {i + 1} 页 ——\n{t}" for i, t in enumerate(pages_text)),
                                    encoding="utf-8")
             else:
-                md_pages = parse_md_pages(jsonl)
-                if not md_pages:
+                md_all: list[str] = []
+                for k, (psrc, a, b) in enumerate(parts, 1):
+                    span = max(1, b - a + 1)
+                    p_lo = 0.05 + 0.68 * done_pages / max(1, total_pages)
+                    p_hi = 0.05 + 0.68 * (done_pages + span) / max(1, total_pages)
+                    if n_parts > 1:
+                        j["log"].append(f"[split] 第 {k}/{n_parts} 卷：第 {a}-{b} 页")
+                    md_all += _api_md_one(client, cfg, model, payload, psrc, j, a - 1,
+                                          k, n_parts, p_lo, p_hi)
+                    done_pages += span
+                if not md_all:
                     raise CloudError("云端未返回任何解析内容", "format")
                 if out is not None and out.suffix.lower() == ".md":
                     md_path = out
                 else:
                     md_path = (out.with_suffix(".md") if out else OUT_DIR / "api_result.md")
                 md_path.parent.mkdir(parents=True, exist_ok=True)
-                md_path.write_text("\n\n".join(f"<!-- 第 {i + 1} 页 -->\n{t}" for i, t in enumerate(md_pages)),
+                md_path.write_text("\n\n".join(f"<!-- 第 {i + 1} 页 -->\n{t}" for i, t in enumerate(md_all)),
                                    encoding="utf-8")
                 if txt:
-                    txt.write_text("\n\n".join(md_pages), encoding="utf-8")
+                    txt.write_text("\n\n".join(md_all), encoding="utf-8")
                 j["md_path"] = str(md_path)
                 j["out_path"] = str(md_path)
                 j["out_kind"] = "md"
-                j["text_pages"] = md_pages
-                j["pages_out"] = len(md_pages)
+                j["text_pages"] = md_all
+                j["pages_out"] = len(md_all)
                 j["size_out"] = md_path.stat().st_size
-                j["chars"] = len("".join(md_pages).replace(" ", "").replace("\n", ""))
+                j["chars"] = len("".join(md_all).replace(" ", "").replace("\n", ""))
                 j["stage"] = "已生成 Markdown"
+
+            if n_parts > 1:     # 分卷临时文件用完即删
+                import shutil as _sh
+                _sh.rmtree(part_dir, ignore_errors=True)
 
             j["status"] = "done"
             j["stage"] = "完成"
