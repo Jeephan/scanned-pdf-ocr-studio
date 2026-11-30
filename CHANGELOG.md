@@ -12,6 +12,11 @@
 - **失败详情横幅**：一句话原因、原始报错、建议、三个快捷操作（重跑 / 换引擎 / 看日志）。
 - **并发提到 10**：`OCRUI_MAX_CONCURRENT`（默认 10）、`OCRUI_JOB_THREADS`（单任务 `-j`，默认 4）+ 内存闸门（`OCRUI_MEM_PER_JOB` 380、`OCRUI_MIN_FREE_MB` 180、`OCRUI_MEM_WAIT` 240）：内存不足时任务转「等待内存」排队而不是报错，第一个任务永远放行，避免整队列卡死。
 
+### 修复
+- **云端「任务提交队列已满（HTTP 400）」**：官方按令牌限并发，原来多个云端任务一起提交会被拒。现在云端提交自动串行（`OCRUI_API_CONCURRENT` 默认 1），并对 400/429/超时/5xx 做 5 次退避重试（30/60/90/120s），任务不再因为队列忙直接判失败。
+- **云端「系统缺少可用中文字体」误报**：改为多候选（simhei/msyh/simsun/Deng/msjh + `assets/fonts/`、`data/fonts/`、`OCRUI_FONT`），失败不再永久缓存、下次自动重试，报错带上具体原因。
+- 新增 `scripts/split_for_cloud.py`：把超过官方 100 页上限的 PDF 按页数拆成分卷（页码连续、每卷仍是完整可搜索 PDF）。
+
 ### 改进
 - `/api/status` 的引擎版本号改为 600s 缓存（原来每次轮询起 4 个子进程，满载时把面板拖慢）；新增 `queue{queued,threads}` 与 `mem{free_mb,per_job_mb,min_free_mb}`，面板显示「可用 x.x GB」。
 - 服务重启时，上次处于 queued/running 的任务标记为失败并写明「服务重启，任务被中断 / 上次状态 / 进度 x% / 点重跑继续」，不再无声挂住。

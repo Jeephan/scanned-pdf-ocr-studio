@@ -115,8 +115,11 @@ MAX_JOB_THREADS = _env_int("OCRUI_JOB_THREADS", 4)
 MEM_PER_JOB_MB = _env_int("OCRUI_MEM_PER_JOB", 380)     # 单任务经验峰值
 MIN_FREE_MB = _env_int("OCRUI_MIN_FREE_MB", 180)        # 留给系统/前端的余量
 MEM_WAIT_TIMEOUT = _env_int("OCRUI_MEM_WAIT", 240)      # 等内存的上限（秒）
+API_CONCURRENT = _env_int("OCRUI_API_CONCURRENT", 1)    # 同时向官方 API 提交的任务数（官方按令牌限并发，>1 会 400 队列满）
+API_RETRY_WAIT = _env_int("OCRUI_API_RETRY_WAIT", 30)   # 被“队列已满”拒绝后的首次退避秒数
 
 _sem = threading.Semaphore(MAX_CONCURRENT)
+_api_sem = threading.Semaphore(API_CONCURRENT)
 _jobs: dict[str, dict] = {}
 _lock = threading.Lock()
 _thumb_cache: dict[tuple[str, int, str], bytes] = {}
@@ -474,6 +477,27 @@ def run_job(j: dict) -> None:
             save_job(j)
 
 
+def _submit_with_retry(client, src: Path, model: str, payload: dict, j: dict) -> str:
+    """官方队列满（HTTP 400）/限流(429)/5xx 时自动退避重试，而不是直接判失败。"""
+    tries = 5
+    for k in range(tries):
+        try:
+            return client.submit_file(src, model, payload)
+        except CloudError as e:
+            msg = str(e)
+            low = msg.lower()
+            transient = any(s in msg for s in ("队列", "稍后重试")) or any(
+                s in low for s in ("queue", "429", "http 5", "timeout", "timed out"))
+            if k >= tries - 1 or not transient:
+                raise
+            wait = API_RETRY_WAIT * (k + 1)
+            j["stage"] = f"官方队列繁忙，{wait}s 后重试（{k + 2}/{tries}）"
+            j["log"].append(f"[api] 提交被拒（{msg}），{wait}s 后自动重试（第 {k + 2}/{tries} 次）")
+            save_job(j)
+            time.sleep(wait)
+    raise CloudError("提交重试仍失败", "api")
+
+
 def run_api_job(j: dict) -> None:
     """PaddleOCR 官方 API（云端）：上传 → 轮询 → 下载结果 → 合成文本层 / 输出 Markdown。"""
     with _sem:
@@ -489,6 +513,8 @@ def run_api_job(j: dict) -> None:
         txt = Path(j["txt_path"]) if j.get("txt_path") else None
         model = j.get("api_model") or cfg.get("model") or "PP-OCRv6"
         j["log"].append(f"[api] 引擎：PaddleOCR 官方 API  ·  模型：{model}")
+        j["log"].append(f"[env] 云端并发上限 {API_CONCURRENT}（超过会排队，避免官方判“队列已满”）")
+        _api_sem.acquire()
         try:
             if (j.get("pages") or 0) > 100:
                 raise CloudError("官方 API 单文档上限 100 页，请先拆分 PDF 再提交", "limit")
@@ -519,7 +545,7 @@ def run_api_job(j: dict) -> None:
             j["stage"] = "上传到云端"
             j["progress"] = 0.05
             save_job(j)
-            job_id = client.submit_file(src, model, payload)
+            job_id = _submit_with_retry(client, src, model, payload, j)
             j["cloud_job"] = job_id
             j["log"].append(f"[api] 云端任务已创建：{job_id}")
             j["stage"] = "云端识别中"
@@ -639,6 +665,7 @@ def run_api_job(j: dict) -> None:
             j["finished"] = now()
             j["log"].append(f"[api] 异常：{type(e).__name__}: {e}")
         finally:
+            _api_sem.release()
             save_job(j)
 
 
@@ -688,7 +715,7 @@ def status() -> dict[str, Any]:
         "server": "ok",
         "versions": _ver_cache,
         "queue": {"running": st["running"], "queued": st["queued"],
-                  "limit": MAX_CONCURRENT, "threads": MAX_JOB_THREADS},
+                  "limit": MAX_CONCURRENT, "threads": MAX_JOB_THREADS, "api": API_CONCURRENT},
         "mem": {"free_mb": avail_mb(), "per_job_mb": MEM_PER_JOB_MB, "min_free_mb": MIN_FREE_MB},
         "stats": {
             "total": len(_jobs),

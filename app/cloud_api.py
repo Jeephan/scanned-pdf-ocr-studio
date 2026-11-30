@@ -1,15 +1,16 @@
-"""PaddleOCR official hosted API client (cloud OCR / document parsing).
+"""PaddleOCR 官方 API（托管服务）接入层 —— 云端 OCR / 文档解析
 
-Protocol follows the official SDK (paddleocr 3.7 `_api_client`):
+协议依据官方 SDK（paddleocr 3.7 的 _api_client）：
   POST {base}/api/v2/ocr/jobs         multipart: model / optionalPayload / file
   GET  {base}/api/v2/ocr/jobs/{id}    -> data.state / extractProgress / resultUrl.jsonUrl
-  GET  jsonUrl (JSONL)                -> {result:{ocrResults:[{prunedResult,...}]}}
-Token: Access Token from AI Studio / paddleocr.com, sent as Bearer.
+  GET  jsonUrl(JSONL)                 -> {result:{ocrResults:[{prunedResult,...}]}}
+令牌：AI Studio / paddleocr.com 取得的 Access Token，按 Bearer 传递。
 """
 from __future__ import annotations
 
 import io
 import json
+import os
 import time
 from pathlib import Path
 from typing import Any, Callable
@@ -201,47 +202,57 @@ def lines_of(pruned: dict) -> list[list[Any]]:
 
 # ---------- 文本层合成 ----------
 _FONT_NAME: str | None = None
-_FONT_TRIED = False
+_FONT_ERR: str | None = None
+
+
+def _font_candidates() -> list[tuple[str, str, int | None]]:
+    """按“体积小、成功率高”的顺序列出候选中文字体（含环境变量与自带字体目录）。"""
+    win = Path(r"C:\Windows\Fonts")
+    cands: list[tuple[str, str, int | None]] = []
+    env = os.environ.get("OCRUI_FONT")
+    if env:
+        cands.append(("OCR-env", env, 0 if env.lower().endswith(".ttc") else None))
+    # 扫描自带字体目录（repo/assets/fonts、data/fonts），支持用户自己塞一个 Noto/思源
+    for d in (Path(os.environ.get("OCRUI_ASSETS", Path(__file__).parent / "assets")) / "fonts",
+              Path(os.environ.get("OCRUI_DATA", "")) / "fonts" if os.environ.get("OCRUI_DATA") else None):
+        if d and d.is_dir():
+            for f in sorted(d.glob("*")):
+                if f.suffix.lower() in (".ttf", ".otf", ".ttc"):
+                    cands.append((f"OCR-{f.stem}", str(f), 0 if f.suffix.lower() == ".ttc" else None))
+    cands += [
+        ("OCR-simhei", str(win / "simhei.ttf"), None),
+        ("OCR-msyh", str(win / "msyh.ttc"), 0),
+        ("OCR-simsun", str(win / "simsun.ttc"), 0),
+        ("OCR-deng", str(win / "Deng.ttf"), None),
+        ("OCR-msjh", str(win / "msjh.ttc"), 0),
+        ("OCR-simsun-b", str(win / "simsun.ttc"), 1),
+        ("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", 0),
+        ("/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc", "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc", 0),
+        ("/usr/share/fonts/wqy-zenhei/wqy-zenhei.ttc", "/usr/share/fonts/wqy-zenhei/wqy-zenhei.ttc", 0),
+    ]
+    return [(n, p, i) for (n, p, i) in cands if p and Path(p).exists()]
 
 
 def register_font() -> str | None:
-    """注册一个含中文的 TrueType 字体（Windows / Linux / macOS 系统字体均可，无需联网下载）。
-
-    注意：reportlab 的 TTFont 只吃 TrueType 轮廓，Noto Sans CJK（CFF/OTF）不行，
-    所以 Linux 侧优先用文泉驿（wqy-microhei / wqy-zenhei，TrueType）。
-    """
-    global _FONT_NAME, _FONT_TRIED
-    if _FONT_TRIED:
+    """注册一个含中文的 TrueType 字体。失败时**不缓存失败结果**（下次自动重试），并记下原因。"""
+    global _FONT_NAME, _FONT_ERR
+    if _FONT_NAME:
         return _FONT_NAME
-    _FONT_TRIED = True
     from reportlab.pdfbase import pdfmetrics
     from reportlab.pdfbase.ttfonts import TTFont
 
-    cands = [
-        # Windows
-        ("OCR-msyh", r"C:\Windows\Fonts\msyh.ttc", 0),
-        ("OCR-simsun", r"C:\Windows\Fonts\simsun.ttc", 0),
-        ("OCR-simhei", r"C:\Windows\Fonts\simhei.ttf", None),
-        # Linux (Docker: fonts-wqy-microhei / fonts-wqy-zenhei / fonts-arphic-uming)
-        ("OCR-wqy-micro", "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc", 0),
-        ("OCR-wqy-zen", "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc", 0),
-        ("OCR-uming", "/usr/share/fonts/truetype/arphic/uming.ttc", 0),
-        ("OCR-droid", "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf", None),
-        # macOS
-        ("OCR-songti", "/System/Library/Fonts/Supplemental/Songti.ttc", 0),
-        ("OCR-arialuni", "/Library/Fonts/Arial Unicode.ttf", None),
-    ]
-    for name, path, idx in cands:
-        if not Path(path).exists():
-            continue
+    errs: list[str] = []
+    for name, path, idx in _font_candidates():
         try:
             pdfmetrics.registerFont(TTFont(name, path) if idx is None
                                     else TTFont(name, path, subfontIndex=idx))
-            _FONT_NAME = name
+            _FONT_NAME, _FONT_ERR = name, None
             return name
-        except Exception:
-            continue
+        except Exception as e:                       # noqa: BLE001
+            errs.append(f"{Path(path).name}: {type(e).__name__}: {e}")
+    _FONT_ERR = "；".join(errs[-3:]) or "未找到任何中文字体文件"
     return None
+
 
 
 def build_page_overlay(w_pt: float, h_pt: float, lines: list[list[Any]],
@@ -252,7 +263,7 @@ def build_page_overlay(w_pt: float, h_pt: float, lines: list[list[Any]],
 
     font = register_font()
     if not font:
-        raise CloudError("系统缺少可用中文字体（msyh.ttc / simsun.ttc）", "font")
+        raise CloudError(f"系统缺少可用中文字体，无法写入文本层（{_FONT_ERR or '未找到字体文件'}）", "font")
 
     buf = io.BytesIO()
     c = canvas.Canvas(buf, pagesize=(w_pt, h_pt))
